@@ -115,6 +115,57 @@ class ParsedTask:
     unparsed_reason: str | None
 
 
+# --- Semantic overlay records -------------------------------------------------
+
+
+@dataclass
+class TransformDesc:
+    """A human/LLM description of one column-to-column transformation.
+
+    ``from_field``/``to_field`` are canonical 4-part field keys
+    (``datasource.catalog.schema.table.column``).
+    """
+
+    from_field: str
+    to_field: str
+    description: str
+    source: str
+
+
+@dataclass
+class SynonymGroup:
+    """A group of fields believed to carry the same business meaning."""
+
+    fields: list[str]
+    reason: str = ""
+
+
+@dataclass
+class CanonicalDecl:
+    """A declared standard field and the aliases it supersedes."""
+
+    field: str
+    aliases: list[str]
+    reason: str = ""
+
+
+@dataclass
+class RelationshipDef:
+    """A join relationship between two Wren models.
+
+    ``source`` is ``"parsed"`` for relationships derived from task SQL or
+    ``"human"`` for hand-written overlay relationships; ``task_ids`` lists
+    the tasks whose SQL evidenced a parsed relationship.
+    """
+
+    name: str
+    models: list[str]
+    join_type: str
+    condition: str
+    source: str = "parsed"
+    task_ids: list[str] = field(default_factory=list)
+
+
 # --- SQLite store row records (graph snapshot) -------------------------------
 
 
