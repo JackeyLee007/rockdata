@@ -59,3 +59,57 @@ class MetadataLoadResult:
 
     tables: dict[str, TableMeta]
     errors: list[str]
+
+
+@dataclass
+class ColumnLineageEdge:
+    """A single parsed column-level lineage edge.
+
+    Edges produced by the SQL parser are derived purely from statement
+    text (``source='parsed'``, ``verification='unverified'`` semantics);
+    those attributes are assigned by later graph-building stages, not
+    carried on this raw record.
+    """
+
+    from_table: TableId
+    from_column: str
+    to_table: TableId
+    to_column: str
+    expression: str
+
+
+@dataclass
+class ParsedJoin:
+    """An equi-join between two physical tables found in a statement.
+
+    ``left_columns``/``right_columns`` are parallel lists: position ``i``
+    of the left list is joined with position ``i`` of the right list.
+    Non-equi join conditions are ignored by the parser.
+    """
+
+    left_table: TableId
+    left_columns: list[str]
+    right_table: TableId
+    right_columns: list[str]
+    condition: str
+
+
+@dataclass
+class ParsedTask:
+    """Result of parsing one task's SQL into lineage and join facts.
+
+    ``table_lineage`` holds deduplicated ``(source, output)`` pairs.
+    ``statements_total``/``statements_failed`` describe per-statement
+    parse outcomes: locally failed statements do not abort the rest, and
+    ``unparsed_reason`` summarizes any failures (``None`` when all
+    statements parsed cleanly).
+    """
+
+    source_tables: list[TableId]
+    output_tables: list[TableId]
+    table_lineage: list[tuple[TableId, TableId]]
+    column_lineage: list[ColumnLineageEdge]
+    joins: list[ParsedJoin]
+    statements_total: int
+    statements_failed: int
+    unparsed_reason: str | None
