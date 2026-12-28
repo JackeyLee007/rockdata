@@ -13,13 +13,19 @@ stripped and the name lowercased, so ``dwd.a.amt`` matches a stored
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
+
+import sqlglot
+import yaml
+from sqlglot import exp
 
 from rockdata.config import ProjectDefaults
 from rockdata.ids import (
     InvalidTableId,
     TableId,
+    model_name,
     normalize_table_id,
     parse_field_ref,
 )
@@ -597,5 +603,122 @@ def task_deps(
             "upstream": walk(up, "to") if want_up else [],
             "downstream": walk(down, "from") if want_down else [],
         }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# MDL join lookup
+# ---------------------------------------------------------------------------
+
+
+def mdl_joins(
+    out_dir: Path, table_a: str, table_b: str, defaults: ProjectDefaults
+) -> dict:
+    """Wren relationships between the models of two tables.
+
+    Both references are normalized with the project defaults. A table that
+    produced no Wren model (it had no typed column metadata) raises
+    :class:`QueryError`. Relationships are matched on the unordered model
+    pair, so argument order does not matter.
+    """
+    out_dir = Path(out_dir)
+    effective = out_dir / "mdl" / "effective"
+
+    def _model(table_ref: str) -> str:
+        table_id = _norm_table(table_ref, defaults)
+        name = model_name(table_id)
+        if not (effective / "models" / name).is_dir():
+            raise QueryError(
+                f"table has no Wren model (missing column metadata): {table_id}"
+            )
+        return name
+
+    model_a = _model(table_a)
+    model_b = _model(table_b)
+
+    relationships: list[dict] = []
+    rel_path = effective / "relationships.yml"
+    if rel_path.is_file():
+        try:
+            payload = yaml.safe_load(rel_path.read_text(encoding="utf-8")) or {}
+        except yaml.YAMLError as exc:
+            raise QueryError(f"{rel_path}: invalid YAML: {exc}") from exc
+        raw = payload.get("relationships") or []
+        if not isinstance(raw, list):
+            raise QueryError(f"{rel_path}: 'relationships' must be a list")
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            models = entry.get("models")
+            if not isinstance(models, list):
+                continue
+            if set(models) != {model_a, model_b}:
+                continue
+            relationships.append(
+                {
+                    "name": entry.get("name"),
+                    "models": list(models),
+                    "join_type": entry.get("join_type"),
+                    "condition": entry.get("condition"),
+                }
+            )
+    relationships.sort(key=lambda r: r["name"] or "")
+    return {"models": [model_a, model_b], "relationships": relationships}
+
+
+# ---------------------------------------------------------------------------
+# read-only SQL escape hatch
+# ---------------------------------------------------------------------------
+
+_WRITE_KEYWORDS = (
+    "insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum"
+    "|replace|reindex"
+)
+_WRITE_KEYWORD_RE = re.compile(rf"\b({_WRITE_KEYWORDS})\b", re.IGNORECASE)
+_READONLY_ROOTS = (exp.Select, exp.Union, exp.Subquery)
+
+
+def sql_query(out_dir: Path, sql_text: str, limit: int = 1000) -> list[dict]:
+    """Run a single read-only SELECT statement against the snapshot.
+
+    The text is checked for write keywords (word-boundary, case-insensitive)
+    and parsed with sqlglot: exactly one statement is allowed and its root
+    must be a SELECT-like node. The connection is opened with
+    ``mode=ro`` so the database can never be modified. Rows are truncated
+    to ``limit``.
+    """
+    sql_text = (sql_text or "").strip()
+    if not sql_text:
+        raise QueryError("empty SQL statement")
+
+    keyword = _WRITE_KEYWORD_RE.search(sql_text)
+    if keyword:
+        raise QueryError(
+            f"read-only queries only: forbidden keyword {keyword.group(0).upper()!r}"
+        )
+
+    try:
+        statements = sqlglot.parse(sql_text)
+    except sqlglot.errors.SqlglotError as exc:
+        raise QueryError(f"could not parse SQL: {exc}") from exc
+    statements = [s for s in statements if s is not None]
+    if len(statements) != 1:
+        raise QueryError(
+            f"exactly one SQL statement is allowed, got {len(statements)}"
+        )
+    root = statements[0]
+    if not isinstance(root, _READONLY_ROOTS):
+        raise QueryError(
+            f"read-only queries only: statement is {root.key.upper()}, not a SELECT"
+        )
+
+    conn = _connect(out_dir)
+    try:
+        cursor = conn.execute(sql_text)
+        rows = cursor.fetchmany(limit + 1)
+        return [dict(row) for row in rows[:limit]]
+    except sqlite3.Error as exc:
+        raise QueryError(f"SQL execution failed: {exc}") from exc
     finally:
         conn.close()

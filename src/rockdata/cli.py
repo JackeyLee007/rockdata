@@ -18,9 +18,11 @@ from rockdata.query import (
     QueryError,
     lineage_field,
     lineage_table,
+    mdl_joins,
     show_field,
     show_table,
     show_task,
+    sql_query,
     task_deps,
 )
 from rockdata.search import search as run_search
@@ -491,3 +493,79 @@ def task_deps_cmd(
                 f"  [hop {e['hop']}] {e['from_task_id']} -> {e['to_task_id']}"
                 f" ({e['dep_type']})"
             )
+
+
+@main.group()
+def mdl() -> None:
+    """Inspect the effective Wren MDL layer."""
+
+
+@mdl.command("join")
+@click.argument("table_a")
+@click.argument("table_b")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def mdl_join(table_a: str, table_b: str, config_path: Path, as_json: bool) -> None:
+    """Show Wren relationships between the models of TABLE_A and TABLE_B."""
+    config = _query_config(config_path)
+    try:
+        result = mdl_joins(config.output_dir, table_a, table_b, config.defaults)
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    click.echo(f"models: {' <-> '.join(result['models'])}")
+    relationships = result["relationships"]
+    if not relationships:
+        click.echo("relationships: none")
+        return
+    click.echo(f"relationships ({len(relationships)}):")
+    for rel in relationships:
+        click.echo(
+            f"  - {rel['name']} [{rel['join_type']}] {rel['condition']}"
+        )
+
+
+@main.command()
+@click.argument("sql")
+@click.option(
+    "--limit",
+    type=int,
+    default=1000,
+    show_default=True,
+    help="Maximum number of rows returned.",
+)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print rows as JSON.")
+def sql(sql: str, limit: int, config_path: Path, as_json: bool) -> None:
+    """Run a single read-only SELECT against the graph snapshot."""
+    config = _query_config(config_path)
+    try:
+        rows = sql_query(config.output_dir, sql, limit=limit)
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(rows)
+        return
+    if not rows:
+        click.echo("no rows")
+        return
+    headers = list(rows[0].keys())
+    click.echo("\t".join(headers))
+    for row in rows:
+        click.echo("\t".join(str(row[h]) for h in headers))
