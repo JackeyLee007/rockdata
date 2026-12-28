@@ -603,3 +603,7 @@ def sql(sql: str, limit: int, config_path: Path, as_json: bool) -> None:
     click.echo("\t".join(headers))
     for row in rows:
         click.echo("\t".join(str(row[h]) for h in headers))
+
+
+if __name__ == "__main__":  # pragma: no cover - enables `python -m rockdata.cli`
+    main()
