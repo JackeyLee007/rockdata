@@ -1,0 +1,909 @@
+"""Self-contained HTML force-directed visualization and Markdown report.
+
+``write_reports`` reads the built SQLite snapshot **read-only** and writes
+two artefacts into the build output directory:
+
+* ``report.html`` — a fully offline page with three tabs: a force-directed
+  canvas view of the task dependency graph, a force-directed canvas view of
+  the table/field lineage graph, and a static report. All data is embedded
+  as one ``window.ROCKDATA`` JSON blob (with ``</`` escaped), all CSS/JS is
+  inline, and nothing references the network.
+* ``report.md`` — headline statistics, hub nodes, isolated tables, tables
+  missing column metadata, unparsed SQL and the conflict list.
+
+The interactive behaviour (tab switching, physics simulation via
+``requestAnimationFrame``, node dragging, click-to-detail panel, search
+filtering) is implemented in vanilla JavaScript with no dependencies.
+"""
+
+from __future__ import annotations
+
+import html as _html
+import json
+import sqlite3
+from pathlib import Path
+
+_HUB_LIMIT = 10
+_MAX_SQL_EMBED = 4000
+
+
+# ---------------------------------------------------------------------------
+# data gathering (read-only)
+# ---------------------------------------------------------------------------
+
+
+def _rows(conn: sqlite3.Connection, sql: str) -> list[dict]:
+    conn.row_factory = sqlite3.Row
+    return [dict(row) for row in conn.execute(sql)]
+
+
+def _gather(db_path: Path) -> dict:
+    """Read every graph table plus derived stats from the snapshot."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        tasks = _rows(
+            conn,
+            "SELECT task_id, name, project, path, datasource, language, sql"
+            " FROM tasks ORDER BY task_id",
+        )
+        for task in tasks:
+            sql_text = task["sql"] or ""
+            if len(sql_text) > _MAX_SQL_EMBED:
+                task["sql"] = sql_text[:_MAX_SQL_EMBED] + "\n-- ...已截断"
+        task_deps = _rows(
+            conn,
+            "SELECT from_task_id, to_task_id, dep_type FROM task_deps"
+            " ORDER BY from_task_id, to_task_id",
+        )
+        task_slots = _rows(
+            conn,
+            "SELECT task_id, slot_type, table_id, upstream_task_id, is_intermediate,"
+            " ordinal FROM task_slots ORDER BY task_id, slot_type, ordinal",
+        )
+        tables = _rows(
+            conn,
+            "SELECT table_id, datasource, catalog, schema_name, name, is_intermediate,"
+            " description, description_source FROM tables ORDER BY table_id",
+        )
+        columns = _rows(
+            conn,
+            "SELECT table_id, column_name, data_type, description, description_source,"
+            " is_canonical, ordinal FROM columns ORDER BY table_id, ordinal, column_name",
+        )
+        table_lineage = _rows(
+            conn,
+            "SELECT from_table_id, to_table_id, task_id, source, verification"
+            " FROM table_lineage ORDER BY from_table_id, to_table_id, task_id",
+        )
+        column_lineage = _rows(
+            conn,
+            "SELECT from_table_id, from_column, to_table_id, to_column, task_id,"
+            " expression, source, verification FROM column_lineage"
+            " ORDER BY from_table_id, from_column, to_table_id, to_column, task_id",
+        )
+        conflicts = _rows(
+            conn,
+            "SELECT id, kind, table_id, column_name, related_table_id, related_column,"
+            " summary, evidence, canonical_field FROM conflicts ORDER BY id",
+        )
+        unparsed = _rows(
+            conn,
+            "SELECT task_id, source_file, reason FROM unparsed_sql ORDER BY task_id",
+        )
+        missing_metadata = [
+            row["table_id"]
+            for row in _rows(
+                conn,
+                "SELECT t.table_id FROM tables t WHERE NOT EXISTS"
+                " (SELECT 1 FROM columns c WHERE c.table_id = t.table_id"
+                " AND c.data_type <> '') ORDER BY t.table_id",
+            )
+        ]
+        stats = {
+            "tasks": len(tasks),
+            "task_slots": len(task_slots),
+            "task_deps": len(task_deps),
+            "tables": len(tables),
+            "columns": len(columns),
+            "table_lineage": len(table_lineage),
+            "column_lineage": len(column_lineage),
+            "conflicts": len(conflicts),
+            "unparsed": len(unparsed),
+        }
+    finally:
+        conn.close()
+
+    # hub nodes: degree = lineage-edge endpoints (+ slot references) / dep edges
+    table_lineage_deg: dict[str, int] = {}
+    slot_tables: set[str] = set()
+    for edge in table_lineage:
+        table_lineage_deg[edge["from_table_id"]] = (
+            table_lineage_deg.get(edge["from_table_id"], 0) + 1
+        )
+        table_lineage_deg[edge["to_table_id"]] = (
+            table_lineage_deg.get(edge["to_table_id"], 0) + 1
+        )
+    for slot in task_slots:
+        slot_tables.add(slot["table_id"])
+    known_tables = {table["table_id"] for table in tables}
+    table_deg = {
+        tid: table_lineage_deg.get(tid, 0) + (1 if tid in slot_tables else 0)
+        for tid in known_tables
+    }
+    hub_tables = [
+        {"table_id": tid, "degree": deg}
+        for tid, deg in sorted(table_deg.items(), key=lambda kv: (-kv[1], kv[0]))[
+            :_HUB_LIMIT
+        ]
+    ]
+    isolated_tables = sorted(
+        tid for tid in known_tables if table_lineage_deg.get(tid, 0) == 0 and tid not in slot_tables
+    )
+
+    task_deg: dict[str, int] = {}
+    task_names = {task["task_id"]: task["name"] for task in tasks}
+    for dep in task_deps:
+        task_deg[dep["from_task_id"]] = task_deg.get(dep["from_task_id"], 0) + 1
+        task_deg[dep["to_task_id"]] = task_deg.get(dep["to_task_id"], 0) + 1
+    hub_tasks = [
+        {"task_id": tid, "name": task_names.get(tid, ""), "degree": deg}
+        for tid, deg in sorted(task_deg.items(), key=lambda kv: (-kv[1], kv[0]))[
+            :_HUB_LIMIT
+        ]
+    ]
+
+    return {
+        "tasks": tasks,
+        "task_deps": task_deps,
+        "task_slots": task_slots,
+        "tables": tables,
+        "columns": columns,
+        "table_lineage": table_lineage,
+        "column_lineage": column_lineage,
+        "conflicts": conflicts,
+        "unparsed_sql": unparsed,
+        "unparsed": unparsed,
+        "stats": stats,
+        "hub_tables": hub_tables,
+        "hub_tasks": hub_tasks,
+        "isolated_tables": isolated_tables,
+        "missing_metadata": missing_metadata,
+    }
+
+
+# ---------------------------------------------------------------------------
+# markdown report
+# ---------------------------------------------------------------------------
+
+
+def _md_cell(value: object) -> str:
+    return str(value if value is not None else "").replace("|", "\\|").replace("\n", " ")
+
+
+def _render_markdown(data: dict) -> str:
+    stats = data["stats"]
+    lines: list[str] = []
+    lines.append("# rockdata 图谱报告")
+    lines.append("")
+    lines.append("## 统计")
+    lines.append("")
+    lines.append("| 指标 | 数量 |")
+    lines.append("| --- | --- |")
+    for label, key in (
+        ("任务", "tasks"),
+        ("任务槽位", "task_slots"),
+        ("任务依赖边", "task_deps"),
+        ("表", "tables"),
+        ("字段", "columns"),
+        ("表血缘边", "table_lineage"),
+        ("字段血缘边", "column_lineage"),
+        ("冲突", "conflicts"),
+        ("未解析 SQL", "unparsed"),
+    ):
+        lines.append(f"| {label} | {stats[key]} |")
+    lines.append("")
+
+    lines.append("## 关键节点")
+    lines.append("")
+    lines.append("### 表节点（度数 Top 10）")
+    lines.append("")
+    lines.append("| 表 | 度数 |")
+    lines.append("| --- | --- |")
+    if data["hub_tables"]:
+        for row in data["hub_tables"]:
+            lines.append(f"| {_md_cell(row['table_id'])} | {row['degree']} |")
+    else:
+        lines.append("| 无 | 0 |")
+    lines.append("")
+    lines.append("### 任务节点（度数 Top 10）")
+    lines.append("")
+    lines.append("| 任务 | 名称 | 度数 |")
+    lines.append("| --- | --- | --- |")
+    if data["hub_tasks"]:
+        for row in data["hub_tasks"]:
+            lines.append(
+                f"| {_md_cell(row['task_id'])} | {_md_cell(row['name'])} | {row['degree']} |"
+            )
+    else:
+        lines.append("| 无 | | 0 |")
+    lines.append("")
+
+    lines.append("## 孤立表")
+    lines.append("")
+    lines.append("无表血缘边且无任务槽位引用的表。")
+    lines.append("")
+    if data["isolated_tables"]:
+        lines.extend(f"- {_md_cell(tid)}" for tid in data["isolated_tables"])
+    else:
+        lines.append("- 无")
+    lines.append("")
+
+    lines.append("## 缺元数据表")
+    lines.append("")
+    lines.append("没有任何带类型字段（`data_type` 非空）的表，需要补充文本元数据。")
+    lines.append("")
+    if data["missing_metadata"]:
+        lines.extend(f"- {_md_cell(tid)}" for tid in data["missing_metadata"])
+    else:
+        lines.append("- 无")
+    lines.append("")
+
+    lines.append("## 未解析 SQL")
+    lines.append("")
+    if data["unparsed_sql"]:
+        lines.append("| 任务 | 文件 | 原因 |")
+        lines.append("| --- | --- | --- |")
+        for row in data["unparsed_sql"]:
+            lines.append(
+                f"| {_md_cell(row['task_id'])} | {_md_cell(row['source_file'])}"
+                f" | {_md_cell(row['reason'])} |"
+            )
+    else:
+        lines.append("无。")
+    lines.append("")
+
+    lines.append("## 冲突列表")
+    lines.append("")
+    if data["conflicts"]:
+        lines.append("| 类型 | 表 | 字段 | 关联 | 概要 | 标准字段 |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for row in data["conflicts"]:
+            related = (
+                f"{row['related_table_id']}.{row['related_column']}"
+                if row["related_table_id"]
+                else ""
+            )
+            lines.append(
+                f"| {_md_cell(row['kind'])} | {_md_cell(row['table_id'])}"
+                f" | {_md_cell(row['column_name'])} | {_md_cell(related)}"
+                f" | {_md_cell(row['summary'])} | {_md_cell(row['canonical_field'])} |"
+            )
+    else:
+        lines.append("无。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# html report
+# ---------------------------------------------------------------------------
+
+
+def _h(value: object) -> str:
+    return _html.escape(str(value if value is not None else ""))
+
+
+def _html_list(items: list[str]) -> str:
+    if not items:
+        return "<p>无</p>"
+    return "<ul>" + "".join(f"<li>{_h(item)}</li>" for item in items) + "</ul>"
+
+
+def _render_report_section(data: dict) -> str:
+    """The static content of the 报告 tab."""
+    stats = data["stats"]
+    parts: list[str] = []
+    parts.append("<h2>统计</h2>")
+    parts.append(
+        "<table class='grid'><tr><th>指标</th><th>数量</th></tr>"
+        + "".join(
+            f"<tr><td>{_h(label)}</td><td>{_h(stats[key])}</td></tr>"
+            for label, key in (
+                ("任务", "tasks"),
+                ("任务槽位", "task_slots"),
+                ("任务依赖边", "task_deps"),
+                ("表", "tables"),
+                ("字段", "columns"),
+                ("表血缘边", "table_lineage"),
+                ("字段血缘边", "column_lineage"),
+                ("冲突", "conflicts"),
+                ("未解析 SQL", "unparsed"),
+            )
+        )
+        + "</table>"
+    )
+    parts.append("<h2>关键节点</h2>")
+    parts.append("<h3>表节点（度数 Top 10）</h3>")
+    parts.append(
+        "<table class='grid'><tr><th>表</th><th>度数</th></tr>"
+        + "".join(
+            f"<tr><td>{_h(row['table_id'])}</td><td>{_h(row['degree'])}</td></tr>"
+            for row in data["hub_tables"]
+        )
+        + "</table>"
+        if data["hub_tables"]
+        else "<p>无</p>"
+    )
+    parts.append("<h3>任务节点（度数 Top 10）</h3>")
+    parts.append(
+        "<table class='grid'><tr><th>任务</th><th>名称</th><th>度数</th></tr>"
+        + "".join(
+            f"<tr><td>{_h(row['task_id'])}</td><td>{_h(row['name'])}</td>"
+            f"<td>{_h(row['degree'])}</td></tr>"
+            for row in data["hub_tasks"]
+        )
+        + "</table>"
+        if data["hub_tasks"]
+        else "<p>无</p>"
+    )
+    parts.append("<h2>孤立表</h2>")
+    parts.append("<p>无表血缘边且无任务槽位引用的表。</p>")
+    parts.append(_html_list(data["isolated_tables"]))
+    parts.append("<h2>缺元数据表</h2>")
+    parts.append("<p>没有任何带类型字段（data_type 非空）的表，需要补充文本元数据。</p>")
+    parts.append(_html_list(data["missing_metadata"]))
+    parts.append("<h2>未解析 SQL</h2>")
+    if data["unparsed_sql"]:
+        parts.append(
+            "<table class='grid'><tr><th>任务</th><th>文件</th><th>原因</th></tr>"
+            + "".join(
+                f"<tr><td>{_h(row['task_id'])}</td><td>{_h(row['source_file'])}</td>"
+                f"<td>{_h(row['reason'])}</td></tr>"
+                for row in data["unparsed_sql"]
+            )
+            + "</table>"
+        )
+    else:
+        parts.append("<p>无</p>")
+    parts.append("<h2>冲突列表</h2>")
+    if data["conflicts"]:
+        parts.append(
+            "<table class='grid'><tr><th>类型</th><th>表</th><th>字段</th>"
+            "<th>关联</th><th>概要</th><th>标准字段</th></tr>"
+            + "".join(
+                "<tr><td>{kind}</td><td>{table}</td><td>{column}</td><td>{related}</td>"
+                "<td>{summary}</td><td>{canonical}</td></tr>".format(
+                    kind=_h(row["kind"]),
+                    table=_h(row["table_id"]),
+                    column=_h(row["column_name"]),
+                    related=_h(
+                        f"{row['related_table_id']}.{row['related_column']}"
+                        if row["related_table_id"]
+                        else ""
+                    ),
+                    summary=_h(row["summary"]),
+                    canonical=_h(row["canonical_field"]),
+                )
+                for row in data["conflicts"]
+            )
+            + "</table>"
+        )
+    else:
+        parts.append("<p>无</p>")
+    return "\n".join(parts)
+
+
+_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rockdata 图谱报告</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+       background: #f4f6fa; color: #1e293b; }
+header { background: #0f172a; color: #e2e8f0; padding: 10px 18px; }
+header h1 { font-size: 16px; margin: 0 0 8px 0; font-weight: 600; }
+#tabs { display: flex; gap: 6px; }
+#tabs button { background: #1e293b; color: #cbd5e1; border: 1px solid #334155;
+               border-radius: 6px 6px 0 0; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+#tabs button.active { background: #f4f6fa; color: #0f172a; font-weight: 600; }
+#toolbar { padding: 8px 18px; background: #e2e8f0; }
+#search { width: 320px; max-width: 90%; padding: 6px 10px; border: 1px solid #94a3b8;
+          border-radius: 6px; font-size: 13px; }
+main { display: flex; align-items: stretch; gap: 10px; padding: 10px 18px; }
+section.view { display: none; flex: 1 1 auto; min-width: 0; }
+section.view.active { display: block; }
+.graph-wrap { position: relative; background: #ffffff; border: 1px solid #cbd5e1;
+              border-radius: 8px; }
+canvas { display: block; }
+.note { padding: 4px 10px; color: #64748b; font-size: 12px; }
+#detail { width: 340px; flex: 0 0 340px; background: #ffffff; border: 1px solid #cbd5e1;
+          border-radius: 8px; padding: 12px 14px; overflow-y: auto; max-height: 80vh; }
+#detail h3 { margin: 4px 0; font-size: 15px; word-break: break-all; }
+#detail .kind { color: #64748b; font-size: 12px; margin: 2px 0 10px 0; }
+#detail h4 { margin: 12px 0 4px 0; font-size: 13px; color: #334155; }
+.kv { display: flex; gap: 8px; font-size: 12px; margin: 3px 0; }
+.kv span { color: #64748b; flex: 0 0 70px; }
+.kv b { font-weight: 500; word-break: break-all; }
+table.grid, #detail table { border-collapse: collapse; font-size: 12px; margin: 6px 0; }
+table.grid th, table.grid td, #detail th, #detail td { border: 1px solid #cbd5e1;
+                                                       padding: 3px 8px; text-align: left; }
+table.grid th { background: #e2e8f0; }
+#detail pre { background: #0f172a; color: #e2e8f0; padding: 8px; border-radius: 6px;
+              font-size: 11px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+.report h2 { font-size: 15px; margin: 18px 0 6px 0; border-bottom: 1px solid #cbd5e1;
+             padding-bottom: 3px; }
+.report h3 { font-size: 13px; margin: 10px 0 4px 0; color: #334155; }
+.report { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>rockdata 图谱报告</h1>
+  <nav id="tabs">
+    <button data-tab="task" class="active">任务依赖图</button>
+    <button data-tab="lineage">表/字段血缘图</button>
+    <button data-tab="report">报告</button>
+  </nav>
+</header>
+<div id="toolbar"><input id="search" type="text" placeholder="搜索节点名称 / ID，高亮匹配节点..."></div>
+<main>
+  <section id="view-task" class="view active">
+    <div class="graph-wrap"><canvas id="canvas-task"></canvas></div>
+    <div id="note-task" class="note"></div>
+  </section>
+  <section id="view-lineage" class="view">
+    <div class="graph-wrap"><canvas id="canvas-lineage"></canvas></div>
+    <div id="note-lineage" class="note"></div>
+  </section>
+  <section id="view-report" class="view"><div class="report">
+__REPORT_HTML__
+  </div></section>
+  <aside id="detail">
+    <h3>节点详情</h3>
+    <div id="detail-body"><p>点击图中的节点查看详情。</p></div>
+  </aside>
+</main>
+<script>
+window.ROCKDATA = __DATA_JSON__;
+(function () {
+  "use strict";
+  var DATA = window.ROCKDATA;
+  var MAX_NODES = 1200;
+  var VIEW_HEIGHT = 620;
+  var COLORS = {
+    task: "#2563eb",
+    table: "#d97706",
+    field: "#059669",
+    member: "rgba(100,116,139,0.12)",
+    fieldLineage: "rgba(16,185,129,0.6)",
+    other: "rgba(71,85,105,0.55)"
+  };
+  var state = { selected: null, query: "" };
+
+  function esc(s) {
+    return String(s === null || s === undefined ? "" : s)
+      .replace(/[&<>"']/g, function (ch) {
+        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch];
+      });
+  }
+  function kv(k, v) {
+    return "<div class='kv'><span>" + esc(k) + "</span><b>" + esc(v) + "</b></div>";
+  }
+
+  // ---------- graph construction ----------
+  function buildTaskGraph() {
+    var nodes = [], edges = [], known = {};
+    DATA.tasks.forEach(function (t) {
+      known[t.task_id] = true;
+      nodes.push({ id: t.task_id, label: t.name || t.task_id, kind: "task", ref: t,
+                   x: 0, y: 0, vx: 0, vy: 0, deg: 0 });
+    });
+    DATA.task_deps.forEach(function (d) {
+      if (known[d.from_task_id] && known[d.to_task_id]) {
+        edges.push({ source: d.from_task_id, target: d.to_task_id, kind: "dep", ref: d });
+      }
+    });
+    return { nodes: nodes, edges: edges };
+  }
+
+  function buildLineageGraph() {
+    var nodes = [], edges = [], known = {};
+    DATA.tables.forEach(function (t) {
+      known[t.table_id] = true;
+      nodes.push({ id: t.table_id, label: t.name || t.table_id, kind: "table", ref: t,
+                   x: 0, y: 0, vx: 0, vy: 0, deg: 0 });
+    });
+    DATA.columns.forEach(function (c) {
+      if (!known[c.table_id]) { return; }
+      var id = c.table_id + "#" + c.column_name;
+      known[id] = true;
+      nodes.push({ id: id, label: c.column_name, kind: "field", ref: c,
+                   x: 0, y: 0, vx: 0, vy: 0, deg: 0 });
+      edges.push({ source: c.table_id, target: id, kind: "member", ref: c });
+    });
+    DATA.table_lineage.forEach(function (l) {
+      if (known[l.from_table_id] && known[l.to_table_id]) {
+        edges.push({ source: l.from_table_id, target: l.to_table_id,
+                     kind: "tablelineage", ref: l });
+      }
+    });
+    DATA.column_lineage.forEach(function (l) {
+      var from = l.from_table_id + "#" + l.from_column;
+      var to = l.to_table_id + "#" + l.to_column;
+      if (known[from] && known[to]) {
+        edges.push({ source: from, target: to, kind: "fieldlineage", ref: l });
+      }
+    });
+    return { nodes: nodes, edges: edges };
+  }
+
+  function capGraph(graph) {
+    if (graph.nodes.length <= MAX_NODES) { return graph; }
+    var deg = {};
+    graph.edges.forEach(function (e) {
+      deg[e.source] = (deg[e.source] || 0) + 1;
+      deg[e.target] = (deg[e.target] || 0) + 1;
+    });
+    graph.nodes.forEach(function (n) { n.deg = deg[n.id] || 0; });
+    var keep = {};
+    graph.nodes.slice().sort(function (a, b) { return b.deg - a.deg; })
+      .slice(0, MAX_NODES).forEach(function (n) { keep[n.id] = true; });
+    return {
+      nodes: graph.nodes.filter(function (n) { return keep[n.id]; }),
+      edges: graph.edges.filter(function (e) { return keep[e.source] && keep[e.target]; }),
+      total: graph.nodes.length
+    };
+  }
+
+  // ---------- one force-directed view ----------
+  function makeView(canvasId, noteId, buildGraph) {
+    var canvas = document.getElementById(canvasId);
+    var ctx = canvas.getContext("2d");
+    var note = document.getElementById(noteId);
+    var graph = capGraph(buildGraph());
+    var nodes = graph.nodes;
+    var edges = graph.edges;
+    var byId = {};
+    nodes.forEach(function (n) { byId[n.id] = n; n.deg = 0; });
+    edges.forEach(function (e) {
+      if (byId[e.source]) { byId[e.source].deg += 1; }
+      if (byId[e.target]) { byId[e.target].deg += 1; }
+    });
+    note.textContent = "节点 " + nodes.length + " / 边 " + edges.length +
+      (graph.total ? "（共 " + graph.total + " 个节点，仅显示度数最高的 " +
+        nodes.length + " 个）" : "");
+    var view = { w: 640, h: VIEW_HEIGHT, alpha: 1 };
+    var initialized = false;
+    var dragging = null;
+    var dragMoved = 0;
+    var hover = null;
+
+    function nodeRadius(node) {
+      return (node.kind === "field" ? 3 : 6) + Math.min(12, node.deg);
+    }
+
+    function resize() {
+      var rect = canvas.parentElement.getBoundingClientRect();
+      var dpr = window.devicePixelRatio || 1;
+      view.w = Math.max(320, Math.floor(rect.width) || 640);
+      view.h = VIEW_HEIGHT;
+      canvas.width = Math.floor(view.w * dpr);
+      canvas.height = Math.floor(view.h * dpr);
+      canvas.style.width = view.w + "px";
+      canvas.style.height = view.h + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (!initialized) {
+        initialized = true;
+        nodes.forEach(function (n) {
+          n.x = view.w / 2 + (Math.random() - 0.5) * view.w * 0.7;
+          n.y = view.h / 2 + (Math.random() - 0.5) * view.h * 0.7;
+        });
+      }
+    }
+
+    function step() {
+      var i, j, a, b, dx, dy, dist2, dist, f, na, nb;
+      var cx = view.w / 2, cy = view.h / 2;
+      var n = nodes.length;
+      // repulsion (short-range cutoff keeps large graphs tractable)
+      for (i = 0; i < n; i++) {
+        a = nodes[i];
+        for (j = i + 1; j < n; j++) {
+          b = nodes[j];
+          dx = a.x - b.x; dy = a.y - b.y;
+          dist2 = dx * dx + dy * dy;
+          if (dist2 > 360000) { continue; }
+          if (dist2 < 0.01) {
+            dx = Math.random() - 0.5; dy = Math.random() - 0.5;
+            dist2 = dx * dx + dy * dy;
+            if (dist2 < 0.0001) { dist2 = 0.0001; }
+          }
+          dist = Math.sqrt(dist2);
+          f = 1400 / dist2;
+          dx /= dist; dy /= dist;
+          a.vx += dx * f; a.vy += dy * f;
+          b.vx -= dx * f; b.vy -= dy * f;
+        }
+      }
+      // springs along edges
+      edges.forEach(function (e) {
+        na = byId[e.source]; nb = byId[e.target];
+        if (!na || !nb) { return; }
+        dx = nb.x - na.x; dy = nb.y - na.y;
+        dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+        f = (dist - (e.kind === "member" ? 34 : 90)) * 0.03;
+        dx /= dist; dy /= dist;
+        na.vx += dx * f; na.vy += dy * f;
+        nb.vx -= dx * f; nb.vy -= dy * f;
+      });
+      // gravity + integration + damping
+      nodes.forEach(function (node) {
+        node.vx += (cx - node.x) * 0.0025;
+        node.vy += (cy - node.y) * 0.0025;
+        if (node !== dragging) {
+          node.vx *= 0.82; node.vy *= 0.82;
+          node.x += node.vx; node.y += node.vy;
+        }
+        if (node.x < 10) { node.x = 10; }
+        if (node.x > view.w - 10) { node.x = view.w - 10; }
+        if (node.y < 10) { node.y = 10; }
+        if (node.y > view.h - 10) { node.y = view.h - 10; }
+      });
+    }
+
+    function drawRing(x, y, r, color) {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, view.w, view.h);
+      var q = state.query;
+      edges.forEach(function (e) {
+        var na = byId[e.source], nb = byId[e.target];
+        if (!na || !nb) { return; }
+        ctx.beginPath();
+        ctx.moveTo(na.x, na.y);
+        ctx.lineTo(nb.x, nb.y);
+        ctx.strokeStyle = e.kind === "member" ? COLORS.member :
+          (e.kind === "fieldlineage" ? COLORS.fieldLineage : COLORS.other);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      });
+      var showLabels = nodes.length <= 150;
+      nodes.forEach(function (node) {
+        var r = nodeRadius(node);
+        var label = String(node.label);
+        var id = String(node.id);
+        var matches = !q || label.toLowerCase().indexOf(q) >= 0 ||
+          id.toLowerCase().indexOf(q) >= 0;
+        ctx.globalAlpha = matches ? 1 : 0.12;
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = node.kind === "task" ? COLORS.task :
+          (node.kind === "table" ? COLORS.table : COLORS.field);
+        ctx.fill();
+        if (q && matches) { drawRing(node.x, node.y, r + 3, "#eab308"); }
+        if (node === hover) { drawRing(node.x, node.y, r + 3, "#64748b"); }
+        if (node === state.selected) { drawRing(node.x, node.y, r + 4, "#1d4ed8"); }
+        if (showLabels || node.deg >= 3 || node === hover || node === state.selected) {
+          ctx.globalAlpha = matches ? 0.85 : 0.1;
+          ctx.fillStyle = "#1e293b";
+          ctx.font = "10px sans-serif";
+          ctx.fillText(label, node.x + r + 3, node.y + 3);
+        }
+        ctx.globalAlpha = 1;
+      });
+    }
+
+    function nodeAt(px, py) {
+      var best = null, bestD = Infinity;
+      nodes.forEach(function (node) {
+        var dx = px - node.x, dy = py - node.y;
+        var d = dx * dx + dy * dy;
+        var r = nodeRadius(node) + 5;
+        if (d <= r * r && d < bestD) { best = node; bestD = d; }
+      });
+      return best;
+    }
+
+    function eventPos(evt) {
+      var rect = canvas.getBoundingClientRect();
+      return { x: evt.clientX - rect.left, y: evt.clientY - rect.top };
+    }
+
+    canvas.addEventListener("mousedown", function (evt) {
+      var p = eventPos(evt);
+      var node = nodeAt(p.x, p.y);
+      if (node) {
+        dragging = node;
+        dragMoved = 0;
+        view.alpha = Math.max(view.alpha, 0.3);
+        evt.preventDefault();
+      }
+    });
+    canvas.addEventListener("mousemove", function (evt) {
+      var p = eventPos(evt);
+      if (dragging) {
+        dragging.x = p.x; dragging.y = p.y;
+        dragging.vx = 0; dragging.vy = 0;
+        dragMoved += 1;
+        view.alpha = Math.max(view.alpha, 0.25);
+      }
+      var node = nodeAt(p.x, p.y);
+      if (node !== hover) {
+        hover = node;
+        canvas.style.cursor = node ? "pointer" : "default";
+      }
+    });
+    window.addEventListener("mouseup", function () {
+      if (dragging) {
+        if (dragMoved < 4) { select(dragging); }
+        dragging = null;
+      }
+    });
+
+    view.resize = resize;
+    view.step = step;
+    view.draw = draw;
+    resize();
+    return view;
+  }
+
+  // ---------- detail panel ----------
+  function detailTask(t) {
+    var ups = [], downs = [], ins = [], outs = [];
+    DATA.task_deps.forEach(function (d) {
+      if (d.to_task_id === t.task_id) { ups.push(d.from_task_id + " (" + d.dep_type + ")"); }
+      if (d.from_task_id === t.task_id) { downs.push(d.to_task_id + " (" + d.dep_type + ")"); }
+    });
+    DATA.task_slots.forEach(function (s) {
+      if (s.task_id !== t.task_id) { return; }
+      if (s.slot_type === "input") { ins.push(s.table_id); } else { outs.push(s.table_id); }
+    });
+    var h = kv("task_id", t.task_id) + kv("项目", t.project) + kv("路径", t.path) +
+      kv("数据源", t.datasource) + kv("语言", t.language) +
+      kv("上游任务", ups.join("、") || "无") + kv("下游任务", downs.join("、") || "无") +
+      kv("输入表", ins.join("、") || "无") + kv("输出表", outs.join("、") || "无");
+    if (t.sql) { h += "<h4>SQL</h4><pre>" + esc(t.sql) + "</pre>"; }
+    return h;
+  }
+
+  function detailTable(t) {
+    var cols = [], ups = [], downs = [];
+    DATA.columns.forEach(function (c) {
+      if (c.table_id === t.table_id) { cols.push(c); }
+    });
+    DATA.table_lineage.forEach(function (l) {
+      if (l.to_table_id === t.table_id) { ups.push(l.from_table_id + " ← " + l.task_id); }
+      if (l.from_table_id === t.table_id) { downs.push(l.to_table_id + " → " + l.task_id); }
+    });
+    var h = kv("table_id", t.table_id) + kv("数据源", t.datasource) +
+      kv("库/Schema", t.schema_name) + kv("描述", t.description || "无") +
+      kv("上游表", ups.join("、") || "无") + kv("下游表", downs.join("、") || "无");
+    h += "<h4>字段（" + cols.length + "）</h4>";
+    if (cols.length) {
+      h += "<table><tr><th>字段</th><th>类型</th><th>说明</th></tr>" +
+        cols.map(function (c) {
+          return "<tr><td>" + esc(c.column_name) + (c.is_canonical ? " ★" : "") +
+            "</td><td>" + esc(c.data_type || "?") + "</td><td>" +
+            esc(c.description || "") + "</td></tr>";
+        }).join("") + "</table>";
+    } else {
+      h += "<p>无字段信息（缺元数据）。</p>";
+    }
+    return h;
+  }
+
+  function detailField(c) {
+    var exprs = [];
+    DATA.column_lineage.forEach(function (l) {
+      if (l.to_table_id === c.table_id && l.to_column === c.column_name) {
+        exprs.push(l.from_table_id + "." + l.from_column +
+          (l.expression ? " = " + l.expression : ""));
+      }
+    });
+    return kv("字段", c.table_id + "#" + c.column_name) +
+      kv("类型", c.data_type || "未知") +
+      kv("说明", c.description || "无") +
+      kv("标准字段", c.is_canonical ? "是" : "否") +
+      kv("来源表达式", exprs.join("；") || "无");
+  }
+
+  function select(node) {
+    state.selected = node;
+    var body = document.getElementById("detail-body");
+    var kindName = { task: "任务节点", table: "表节点", field: "字段节点" }[node.kind] || "";
+    var h = "<h3>" + esc(node.label) + "</h3><p class='kind'>" + esc(kindName) + "</p>";
+    if (node.kind === "task") { h += detailTask(node.ref); }
+    else if (node.kind === "table") { h += detailTable(node.ref); }
+    else { h += detailField(node.ref); }
+    body.innerHTML = h;
+  }
+
+  // ---------- tabs, search, main loop ----------
+  var views = {
+    task: makeView("canvas-task", "note-task", buildTaskGraph),
+    lineage: makeView("canvas-lineage", "note-lineage", buildLineageGraph)
+  };
+  var sections = {
+    task: document.getElementById("view-task"),
+    lineage: document.getElementById("view-lineage"),
+    report: document.getElementById("view-report")
+  };
+  var tabButtons = Array.prototype.slice.call(document.querySelectorAll("#tabs button"));
+  var active = "task";
+
+  tabButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      tabButtons.forEach(function (b) { b.classList.toggle("active", b === btn); });
+      active = btn.getAttribute("data-tab");
+      Object.keys(sections).forEach(function (key) {
+        sections[key].classList.toggle("active", key === active);
+      });
+      if (views[active]) { views[active].resize(); }
+    });
+  });
+
+  var search = document.getElementById("search");
+  search.addEventListener("input", function () {
+    state.query = search.value.trim().toLowerCase();
+  });
+
+  window.addEventListener("resize", function () {
+    Object.keys(views).forEach(function (key) { views[key].resize(); });
+  });
+
+  function frame() {
+    var v = views[active];
+    if (v) {
+      if (v.alpha > 0.005) {
+        v.step();
+        v.alpha *= 0.985;
+      }
+      v.draw();
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _render_html(data: dict) -> str:
+    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return (
+        _TEMPLATE.replace("__REPORT_HTML__", _render_report_section(data))
+        .replace("__DATA_JSON__", payload)
+    )
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+
+def write_reports(out_dir: Path) -> tuple[Path, Path]:
+    """Write ``report.html`` and ``report.md`` into ``out_dir``.
+
+    Reads ``out_dir/rockdata.db`` in read-only mode; never modifies the
+    snapshot. Returns ``(html_path, md_path)``.
+    """
+    db_path = Path(out_dir) / "rockdata.db"
+    data = _gather(db_path)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    html_path = out_dir / "report.html"
+    md_path = out_dir / "report.md"
+    html_path.write_text(_render_html(data), encoding="utf-8")
+    md_path.write_text(_render_markdown(data), encoding="utf-8")
+    return html_path, md_path

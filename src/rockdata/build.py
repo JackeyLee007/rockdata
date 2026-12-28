@@ -46,6 +46,7 @@ from rockdata.models import (
     UnparsedRow,
 )
 from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
+from rockdata.report import write_reports
 from rockdata.search import build_search_docs
 from rockdata.semantic import DESCRIBED_SOURCES, apply_semantic_overlay
 from rockdata.store import SCHEMA_VERSION, read_source_cache, write_snapshot, write_source_cache
@@ -205,6 +206,9 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         meta={"schema_version": SCHEMA_VERSION},
     )
     write_source_cache(db_path, fresh_cache)
+    # Offline reports (self-contained HTML force-directed views + markdown)
+    # are written last, after the snapshot is complete.
+    write_reports(config.output_dir)
 
     return BuildResult(
         tasks=len(tasks),
