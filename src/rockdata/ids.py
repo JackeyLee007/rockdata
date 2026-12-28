@@ -70,6 +70,20 @@ def table_id_from_str(raw: str) -> TableId:
     return TableId(datasource, catalog, schema, table)
 
 
+def normalize_identifier(raw: str) -> str:
+    """Normalize a SQL column identifier for storage and semantic lookups.
+
+    Surrounding matching double quotes/backticks are removed and doubled
+    quote characters inside them are unescaped. SQL identifiers are stored
+    lowercase so parsed endpoints and text metadata share one identity.
+    """
+    name = (raw or "").strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in ('"', "`"):
+        quote = name[0]
+        name = name[1:-1].replace(quote * 2, quote)
+    return name.lower()
+
+
 def parse_field_ref(raw: str, defaults: ProjectDefaults) -> tuple[TableId, str]:
     """Parse a field reference into ``(TableId, column)``.
 
@@ -79,12 +93,12 @@ def parse_field_ref(raw: str, defaults: ProjectDefaults) -> tuple[TableId, str]:
     table_part, _, column = raw.rpartition(".")
     if not table_part or not column:
         raise InvalidTableId(f"field ref must be <table>.<column>: {raw!r}")
-    return normalize_table_id(table_part, defaults), column
+    return normalize_table_id(table_part, defaults), normalize_identifier(column)
 
 
 def field_key(table_id: TableId, column: str) -> str:
-    """Stable string key for a field (table id plus column)."""
-    return f"{table_id}.{column}"
+    """Stable string key for a field (table id plus normalized column)."""
+    return f"{table_id}.{normalize_identifier(column)}"
 
 
 _INTERMEDIATE_RE = re.compile(r"^(tmp|temp)(_|$)|(_(tmp|temp))$")

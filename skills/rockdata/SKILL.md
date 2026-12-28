@@ -27,10 +27,13 @@ description: >-
 
 查询前检查 `rockdata-out/rockdata.db`（产物目录来自配置 `output_dir`，默认 `rockdata-out`）：
 
-- 文件不存在 → 先运行 `rockdata build`。
+- 文件不存在 → 先运行 `rockdata build --json`。
 - 源文件（dataworks_dirs / metadata_files）或 `rockdata.config.yaml` 比产物新，或查询
-  报 "snapshot not found" → 重新运行 `rockdata build`（增量，只重解析变化过的任务）。
-- 结果看起来陈旧/不一致时可用 `rockdata build --force` 全量重建。
+  报 "snapshot not found" → 重新运行 `rockdata build --json`（增量缓存同时校验任务 SQL、
+  元数据字段、默认表前缀和 SQL dialect；任一解析输入变化都会自动重解析）。
+- 结果看起来陈旧/不一致时可用 `rockdata build --force --json` 全量重建。
+- 构建后检查 JSON 的 `warnings`，并在非零时查看 `report.md` 的“构建警告”，不要把缺输入的
+  不完整图谱当作完整结果回答。
 - 产物已存在且新鲜 → 直接查询，不要重建。
 
 ## 2. 查询速查表（按五类目标）

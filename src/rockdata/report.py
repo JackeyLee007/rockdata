@@ -90,6 +90,16 @@ def _gather(db_path: Path) -> dict:
             conn,
             "SELECT task_id, source_file, reason FROM unparsed_sql ORDER BY task_id",
         )
+        warning_rows = _rows(
+            conn, "SELECT value FROM meta WHERE key='build_warnings'"
+        )
+        try:
+            warnings = json.loads(warning_rows[0]["value"]) if warning_rows else []
+        except (json.JSONDecodeError, TypeError):
+            warnings = ["snapshot contains invalid build warning metadata"]
+        if not isinstance(warnings, list):
+            warnings = [str(warnings)]
+        warnings = [str(warning) for warning in warnings]
         missing_metadata = [
             row["table_id"]
             for row in _rows(
@@ -109,6 +119,7 @@ def _gather(db_path: Path) -> dict:
             "column_lineage": len(column_lineage),
             "conflicts": len(conflicts),
             "unparsed": len(unparsed),
+            "warnings": len(warnings),
         }
     finally:
         conn.close()
@@ -163,6 +174,7 @@ def _gather(db_path: Path) -> dict:
         "conflicts": conflicts,
         "unparsed_sql": unparsed,
         "unparsed": unparsed,
+        "warnings": warnings,
         "stats": stats,
         "hub_tables": hub_tables,
         "hub_tasks": hub_tasks,
@@ -199,6 +211,7 @@ def _render_markdown(data: dict) -> str:
         ("字段血缘边", "column_lineage"),
         ("冲突", "conflicts"),
         ("未解析 SQL", "unparsed"),
+        ("构建警告", "warnings"),
     ):
         lines.append(f"| {label} | {stats[key]} |")
     lines.append("")
@@ -246,6 +259,14 @@ def _render_markdown(data: dict) -> str:
         lines.extend(f"- {_md_cell(tid)}" for tid in data["missing_metadata"])
     else:
         lines.append("- 无")
+    lines.append("")
+
+    lines.append("## 构建警告")
+    lines.append("")
+    if data["warnings"]:
+        lines.extend(f"- {_md_cell(warning)}" for warning in data["warnings"])
+    else:
+        lines.append("无。")
     lines.append("")
 
     lines.append("## 未解析 SQL")
@@ -352,6 +373,8 @@ def _render_report_section(data: dict) -> str:
     parts.append("<h2>缺元数据表</h2>")
     parts.append("<p>没有任何带类型字段（data_type 非空）的表，需要补充文本元数据。</p>")
     parts.append(_html_list(data["missing_metadata"]))
+    parts.append("<h2>构建警告</h2>")
+    parts.append(_html_list(data["warnings"]))
     parts.append("<h2>未解析 SQL</h2>")
     if data["unparsed_sql"]:
         parts.append(

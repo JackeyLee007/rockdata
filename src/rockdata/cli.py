@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import asdict
 from pathlib import Path
 
 import click
@@ -72,11 +73,24 @@ def main() -> None:
     help="Project configuration file.",
 )
 @click.option("--force", is_flag=True, help="Ignore the parse cache and re-parse everything.")
-def build(config_path: Path, force: bool) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Print build results as JSON.")
+def build(config_path: Path, force: bool, as_json: bool) -> None:
     """Build the graph snapshot (out_dir/rockdata.db)."""
     config = load_config(config_path)
     result = build_project(config, force=force)
     db_path = config.output_dir / "rockdata.db"
+    if as_json:
+        payload = asdict(result)
+        payload["project"] = config.name
+        payload["outputs"] = {
+            "snapshot": str(db_path),
+            "report_html": str(config.output_dir / "report.html"),
+            "report_md": str(config.output_dir / "report.md"),
+            "mdl_generated": str(config.output_dir / "mdl" / "generated"),
+            "mdl_effective": str(config.output_dir / "mdl" / "effective"),
+        }
+        _print_json(payload)
+        return
     click.echo(f"project: {config.name}")
     click.echo(
         f"tasks: {result.tasks} (parsed {result.tasks_parsed},"
@@ -88,6 +102,9 @@ def build(config_path: Path, force: bool) -> None:
     )
     click.echo(f"task deps: {result.task_deps}, conflicts: {result.conflicts}")
     click.echo(f"models: {result.models}")
+    click.echo(f"warnings: {len(result.warnings)}")
+    for warning in result.warnings:
+        click.echo(f"  warning: {warning}")
     click.echo(f"snapshot written: {db_path}")
 
 

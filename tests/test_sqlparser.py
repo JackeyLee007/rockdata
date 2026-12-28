@@ -1,5 +1,7 @@
+import pytest
+
 from rockdata.config import ProjectDefaults
-from rockdata.sqlparser import parse_task_sql, parsed_to_json, parsed_from_json
+from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
 
 D = ProjectDefaults("ds1", "cat1", "default")
 
@@ -47,3 +49,47 @@ def test_cte_and_ctas_star_with_schema():
 def test_serialization_roundtrip():
     p = parse_task_sql("INSERT OVERWRITE TABLE dwd.a SELECT id FROM ods.b", D)
     assert parsed_from_json(parsed_to_json(p)) == p
+
+
+def test_empty_sql_is_recorded_as_unresolved():
+    p = parse_task_sql("  \n ; ", D)
+    assert p.statements_failed == 1
+    assert p.unparsed_reason is not None
+    assert "empty SQL" in p.unparsed_reason
+    assert p.source_tables == [] and p.output_tables == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "expect_unresolved"),
+    [
+        (
+            (
+                "MERGE INTO dwd.t AS t USING ods.s AS s ON t.id = s.id "
+                "WHEN MATCHED THEN UPDATE SET t.total = s.amt "
+                "WHEN NOT MATCHED THEN INSERT (id, total) VALUES (s.id, s.amt)"
+            ),
+            True,
+        ),
+        (
+            "UPDATE dwd.t SET total = s.amt FROM ods.s AS s WHERE t.id = s.id",
+            True,
+        ),
+        (
+            (
+                "DELETE FROM dwd.t WHERE EXISTS "
+                "(SELECT 1 FROM ods.s WHERE ods.s.id = dwd.t.id)"
+            ),
+            False,
+        ),
+    ],
+)
+def test_dml_write_target_and_table_lineage(sql, expect_unresolved):
+    p = parse_task_sql(sql, D)
+    assert [str(t) for t in p.output_tables] == ["ds1.cat1.dwd.t"]
+    assert [str(t) for t in p.source_tables] == ["ds1.cat1.ods.s"]
+    assert [(str(a), str(b)) for a, b in p.table_lineage] == [
+        ("ds1.cat1.ods.s", "ds1.cat1.dwd.t")
+    ]
+    assert all(str(edge.from_table) != "ds1.cat1.dwd.t" for edge in p.column_lineage)
+    assert (p.statements_failed == 1) is expect_unresolved
+    assert (p.unparsed_reason is not None) is expect_unresolved

@@ -47,9 +47,15 @@ wren_data_source: spark
 ## 构建
 
 ```bash
-uv run rockdata build            # 增量：只重解析变化过的任务（大任务量默认方式）
+uv run rockdata build            # 增量：任务 SQL + 元数据 schema + 解析配置未变时复用缓存
 uv run rockdata build --force    # 全量重建
+uv run rockdata build --json     # 机器可读计数、警告与产物路径
 ```
+
+元数据字段、默认表前缀或 `sql_dialect` 变化会自动使相关解析缓存失效。元数据/调度文件缺失或损坏时，
+构建结果会包含警告，CLI 会逐条显示，HTML / Markdown 报告的“构建警告”章节也会记录。
+`MERGE` / `UPDATE` / `DELETE` 会生成正确的目标表与表级血缘；当前 `MERGE` / `UPDATE` 的字段级转换
+会明确标为未解析，而不会产生反向或不完整的字段血缘。
 
 ## 命令列表
 
@@ -93,7 +99,7 @@ rockdata-out/
 ```
 
 重新 `rockdata build` 不会覆盖 overlay 中的人工语义（标准字段声明、手写 join、
-LLM 补的描述）；版本管理交给 Git。
+LLM 补的描述）；generated / effective 会整体清理重建，已删除的模型或 cube 不会残留。版本管理交给 Git。
 
 ## 语义补全（只对指定表）
 

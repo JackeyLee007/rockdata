@@ -121,19 +121,15 @@ def search(out_dir: Path, query: str, limit: int = 20) -> list[dict]:
     try:
         rows: list[tuple] | None = None
         if len(q) >= _MIN_FTS_CHARS:
-            rows = _fts_rows(conn, q)
+            rows = _fts_rows(conn, q, limit)
         if rows is None:
-            rows = _like_rows(conn, q)
+            rows = _like_rows(conn, q, limit)
     finally:
         conn.close()
 
-    lowered = q.lower()
-    ranked = sorted(
-        rows, key=lambda r: (0 if lowered in (r[2] or "").lower() else 1, r[4], r[0], r[1])
-    )
     results: list[dict] = []
     seen: set[tuple[str, str]] = set()
-    for kind, key, name, body, _score in ranked:
+    for kind, key, name, body, _score in rows:
         if (kind, key) in seen:
             continue
         seen.add((kind, key))
@@ -150,32 +146,35 @@ def search(out_dir: Path, query: str, limit: int = 20) -> list[dict]:
     return results
 
 
-def _fts_rows(conn: sqlite3.Connection, q: str) -> list[tuple] | None:
+def _fts_rows(conn: sqlite3.Connection, q: str, limit: int) -> list[tuple] | None:
     """Query the FTS5 index with ``q`` wrapped as a quoted phrase.
 
-    Returns ``None`` when FTS5 rejects the query (an ``OperationalError``)
-    so the caller can fall back to ``LIKE``.
+    Ranking and limiting happen in SQL so a small result does not fetch every
+    matching document body. Returns ``None`` when FTS5 rejects the query (an
+    ``OperationalError``) so the caller can fall back to ``LIKE``.
     """
     phrase = '"' + q.replace('"', '""') + '"'
     try:
         return conn.execute(
             "SELECT kind, key, name, body, bm25(search_index) AS score"
             " FROM search_index WHERE search_index MATCH ?"
-            " ORDER BY score, kind, key",
-            (phrase,),
+            " ORDER BY CASE WHEN instr(lower(name), ?) > 0 THEN 0 ELSE 1 END,"
+            " score, kind, key LIMIT ?",
+            (phrase, q.lower(), limit),
         ).fetchall()
     except sqlite3.OperationalError:
         return None
 
 
-def _like_rows(conn: sqlite3.Connection, q: str) -> list[tuple]:
+def _like_rows(conn: sqlite3.Connection, q: str, limit: int) -> list[tuple]:
     """Substring-match name and body (short queries and FTS fallback)."""
     pattern = f"%{_escape_like(q.lower())}%"
     return conn.execute(
         "SELECT kind, key, name, body, 0.0 AS score FROM search_index"
         " WHERE lower(name) LIKE ? ESCAPE '\\' OR lower(body) LIKE ? ESCAPE '\\'"
-        " ORDER BY kind, key",
-        (pattern, pattern),
+        " ORDER BY CASE WHEN instr(lower(name), ?) > 0 THEN 0 ELSE 1 END,"
+        " kind, key LIMIT ?",
+        (pattern, pattern, q.lower(), limit),
     ).fetchall()
 
 

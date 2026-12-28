@@ -79,3 +79,54 @@ def test_relationships_from_parsed_and_effective_human_override(tmp_path):
     assert eff.relationships == [human]
     written = yaml.safe_load((tmp_path / "mdl" / "effective" / "relationships.yml").read_text())
     assert len(written["relationships"]) == 1 and written["relationships"][0]["name"] == "h1"
+
+
+def _config():
+    return type("C", (), {"name": "demo", "defaults": D, "wren_data_source": "spark"})()
+
+
+def _overlay(cubes=None):
+    return type("O", (), {
+        "human_relationships": [], "cubes": cubes or [], "table_descriptions": {},
+        "column_descriptions": {}, "canonical": []})()
+
+
+def test_regeneration_removes_deleted_models_and_cubes_but_not_overlay(tmp_path):
+    tables, cols = _rows()
+    write_effective_mdl(
+        tmp_path, config=_config(), tables=tables, columns=cols,
+        relationships=[], overlay=_overlay([{"name": "old_cube", "sql": "SELECT 1"}]),
+    )
+    for layer in ("generated", "effective"):
+        assert (tmp_path / "mdl" / layer / "models" / "dwd__customers").is_dir()
+    assert (tmp_path / "mdl" / "effective" / "cubes" / "old_cube").is_dir()
+    overlay_file = tmp_path / "mdl" / "overlay" / "semantic.yaml"
+    overlay_file.parent.mkdir(parents=True)
+    overlay_file.write_text("human input\n", encoding="utf-8")
+
+    write_effective_mdl(
+        tmp_path, config=_config(), tables=tables[:1], columns=cols[:2],
+        relationships=[], overlay=_overlay(),
+    )
+    for layer in ("generated", "effective"):
+        assert (tmp_path / "mdl" / layer / "models" / "dwd__orders").is_dir()
+        assert not (tmp_path / "mdl" / layer / "models" / "dwd__customers").exists()
+    assert not (tmp_path / "mdl" / "effective" / "cubes" / "old_cube").exists()
+    assert overlay_file.read_text(encoding="utf-8") == "human input\n"
+
+
+def test_cross_catalog_model_name_collision_fails_clearly(tmp_path):
+    first = TableRow("ds1.cat1.dwd.orders", "ds1", "cat1", "dwd", "orders")
+    second = TableRow("ds1.cat2.dwd.orders", "ds1", "cat2", "dwd", "orders")
+    columns = [
+        ColumnRow(first.table_id, "id", "BIGINT"),
+        ColumnRow(second.table_id, "id", "BIGINT"),
+    ]
+    with pytest.raises(ValueError, match="model name collision.*dwd__orders") as exc:
+        write_generated_mdl(
+            tmp_path / "generated", config=_config(), tables=[first, second],
+            columns=columns, relationships=[],
+        )
+    message = str(exc.value)
+    assert first.table_id in message and second.table_id in message
+    assert not (tmp_path / "generated" / "models" / "dwd__orders").exists()

@@ -20,6 +20,7 @@ def discover_tasks(
     *,
     skip_path_parts: list[str] = ["作废流程"],
     default_datasource: str = "spark_catalog",
+    errors: list[str] | None = None,
 ) -> list[TaskRecord]:
     """Discover task records under ``source_dirs``.
 
@@ -31,11 +32,15 @@ def discover_tasks(
     records: list[TaskRecord] = []
     for source_dir in source_dirs:
         source_dir = Path(source_dir)
+        if not source_dir.is_dir():
+            if errors is not None:
+                errors.append(f"dataworks path not found: {source_dir}")
+            continue
         for path in sorted(source_dir.rglob("*.schedule.json")):
             rel = path.relative_to(source_dir)
             if any(part in skip_path_parts for part in rel.parts):
                 continue
-            record = _parse_schedule(path, rel, default_datasource)
+            record = _parse_schedule(path, rel, default_datasource, errors)
             if record is not None:
                 records.append(record)
     records.sort(key=lambda r: r.source_file)
@@ -43,26 +48,52 @@ def discover_tasks(
 
 
 def _parse_schedule(
-    path: Path, rel: Path, default_datasource: str
+    path: Path,
+    rel: Path,
+    default_datasource: str,
+    errors: list[str] | None = None,
 ) -> TaskRecord | None:
-    text = path.read_text(encoding="utf-8")
+    def _warn(message: str) -> None:
+        if errors is not None:
+            errors.append(f"{path}: {message}")
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        _warn(f"cannot read file: {exc}")
+        return None
     try:
         doc = json.loads(text)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        _warn(f"invalid JSON: {exc}")
         return None
-    nodes = (doc.get("spec") or {}).get("nodes") or []
-    if not nodes:
+    if not isinstance(doc, dict):
+        _warn("schedule root must be an object")
+        return None
+    spec = doc.get("spec") or {}
+    nodes = spec.get("nodes") if isinstance(spec, dict) else None
+    if not isinstance(nodes, list) or not nodes:
+        _warn("no schedule nodes found")
         return None
     node = nodes[0]
+    if not isinstance(node, dict):
+        _warn("first schedule node must be an object")
+        return None
 
     script = node.get("script") or {}
+    if not isinstance(script, dict):
+        _warn("script must be an object")
+        return None
     sql = str(script.get("content") or "")
     if not sql:
         sibling = path.with_name(path.name.replace(".schedule.json", ".sql"))
         if sibling.is_file():
             # Missing script content: fall back to the sibling SQL file so
             # later stages can still parse lineage (or report it unresolved).
-            sql = sibling.read_text(encoding="utf-8")
+            try:
+                sql = sibling.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                _warn(f"cannot read sibling SQL {sibling}: {exc}")
 
     datasource_node = node.get("datasource") or {}
     metadata = datasource_node.get("metadata") or {}

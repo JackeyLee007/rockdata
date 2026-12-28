@@ -20,7 +20,13 @@ from sqlglot.lineage import Node, lineage
 from sqlglot.optimizer.qualify import qualify
 
 from rockdata.config import ProjectDefaults
-from rockdata.ids import InvalidTableId, TableId, normalize_table_id, table_id_from_str
+from rockdata.ids import (
+    InvalidTableId,
+    TableId,
+    normalize_identifier,
+    normalize_table_id,
+    table_id_from_str,
+)
 from rockdata.models import ColumnLineageEdge, ParsedJoin, ParsedTask
 
 _PLACEHOLDER_RE = re.compile(r"\$\{[^}]+\}")
@@ -88,7 +94,9 @@ def _schema_map(table_schemas: dict[str, list[str]] | None) -> dict:
             schema, table = parts[0], parts[1]
         else:
             continue
-        mapping.setdefault(schema, {})[table] = {c: _DUMMY_TYPE for c in columns}
+        mapping.setdefault(schema, {})[table] = {
+            normalize_identifier(c): _DUMMY_TYPE for c in columns
+        }
     return mapping
 
 
@@ -126,7 +134,7 @@ def _write_target(
     """Return the statement's write target and declared column names."""
     target: exp.Table | None = None
     declared: list[str] | None = None
-    if isinstance(statement, exp.Insert):
+    if isinstance(statement, (exp.Insert, exp.Merge, exp.Update, exp.Delete)):
         this = statement.this
         if isinstance(this, exp.Table):
             target = this
@@ -135,7 +143,7 @@ def _write_target(
         if isinstance(this, exp.Schema):
             if isinstance(this.this, exp.Table):
                 target = this.this
-            declared = [col.name for col in this.expressions if col.name]
+            declared = [normalize_identifier(col.name) for col in this.expressions if col.name]
         elif isinstance(this, exp.Table):
             target = this
     if target is None:
@@ -233,7 +241,7 @@ def _column_lineage(
             from_id = _resolve(_dotted(source), defaults)
             if from_id is None:
                 continue
-            column = leaf.name.rsplit(".", 1)[-1]
+            column = normalize_identifier(leaf.name.rsplit(".", 1)[-1])
             if _PLACEHOLDER_MARK in column:
                 continue
             edges.append(
@@ -241,7 +249,7 @@ def _column_lineage(
                     from_table=from_id,
                     from_column=column,
                     to_table=target_id,
-                    to_column=to_name,
+                    to_column=normalize_identifier(to_name),
                     expression=expression,
                 )
             )
@@ -279,12 +287,16 @@ def _joins(
             if left_id is None or right_side_id is None:
                 continue
             if right_side_id == right_id and left_id != right_id:
-                pair_left_id, pair_left_col, pair_right_col = left_id, lhs.name, rhs.name
+                pair_left_id, pair_left_col, pair_right_col = (
+                    left_id,
+                    normalize_identifier(lhs.name),
+                    normalize_identifier(rhs.name),
+                )
             elif left_id == right_id and right_side_id != right_id:
                 pair_left_id, pair_left_col, pair_right_col = (
                     right_side_id,
-                    rhs.name,
-                    lhs.name,
+                    normalize_identifier(rhs.name),
+                    normalize_identifier(lhs.name),
                 )
             else:
                 continue
@@ -315,6 +327,17 @@ def parse_task_sql(
 ) -> ParsedTask:
     """Parse one task's SQL into tables, column lineage and joins."""
     processed = _preprocess(sql)
+    if not processed.replace(";", "").strip():
+        return ParsedTask(
+            source_tables=[],
+            output_tables=[],
+            table_lineage=[],
+            column_lineage=[],
+            joins=[],
+            statements_total=1,
+            statements_failed=1,
+            unparsed_reason="statement 1: empty SQL",
+        )
     statements = _split_statements(processed, dialect)
     schema_map = _schema_map(table_schemas)
 
@@ -365,12 +388,22 @@ def parse_task_sql(
                     table_lineage.append(pair)
         if target_id is not None:
             _add_unique(output_tables, target_id)
-            projections = _select_projections(statement)
-            column_lineage.extend(
-                _column_lineage(
-                    statement, target_id, projections, declared, defaults, schema_map, dialect
+            if isinstance(statement, (exp.Merge, exp.Update)):
+                # DML assignments do not have the SELECT projection shape used
+                # by sqlglot.lineage. Keep correct table facts, but make the
+                # unavailable column transformations visible as unresolved.
+                statements_failed += 1
+                reasons.append(
+                    f"statement {index}: {type(statement).__name__.upper()} column"
+                    " lineage is not supported; table lineage only"
                 )
-            )
+            elif not isinstance(statement, exp.Delete):
+                projections = _select_projections(statement)
+                column_lineage.extend(
+                    _column_lineage(
+                        statement, target_id, projections, declared, defaults, schema_map, dialect
+                    )
+                )
         joins.extend(_joins(statement, tables_by_alias, dialect))
 
     table_lineage.sort(key=lambda pair: (str(pair[0]), str(pair[1])))

@@ -24,14 +24,22 @@ the build — it is recorded in ``unparsed_sql`` instead.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import json
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rockdata.adapters.dataworks import discover_tasks
 from rockdata.adapters.metadata import load_metadata_files
 from rockdata.config import Config
 from rockdata.conflicts import canonical_field_set, detect_conflicts
-from rockdata.ids import TableId, is_intermediate_table, model_name, table_id_from_str
+from rockdata.ids import (
+    TableId,
+    is_intermediate_table,
+    model_name,
+    normalize_identifier,
+    table_id_from_str,
+)
 from rockdata.mdl import load_overlay, relationships_from_parsed, write_effective_mdl
 from rockdata.models import (
     ColumnLineageRow,
@@ -45,11 +53,40 @@ from rockdata.models import (
     TaskRecord,
     UnparsedRow,
 )
-from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
 from rockdata.report import write_reports
 from rockdata.search import build_search_docs
 from rockdata.semantic import DESCRIBED_SOURCES, apply_semantic_overlay
-from rockdata.store import SCHEMA_VERSION, read_source_cache, write_snapshot, write_source_cache
+from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
+from rockdata.store import (
+    SCHEMA_VERSION,
+    read_source_cache,
+    write_snapshot,
+    write_source_cache,
+)
+
+_PARSE_CACHE_VERSION = "2"
+
+
+def _parse_fingerprint(
+    config: Config, table_schemas: dict[str, list[str]]
+) -> str:
+    """Fingerprint every deterministic input to task SQL parsing."""
+    payload = {
+        "parser_version": _PARSE_CACHE_VERSION,
+        "defaults": {
+            "datasource": config.defaults.datasource,
+            "catalog": config.defaults.catalog,
+            "schema": config.defaults.schema,
+        },
+        "dialect": config.sql_dialect,
+        "table_schemas": table_schemas,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _cache_hash(source_hash: str, fingerprint: str) -> str:
+    return hashlib.sha256(f"{source_hash}:{fingerprint}".encode()).hexdigest()
 
 
 @dataclass
@@ -68,23 +105,27 @@ class BuildResult:
     unparsed: int
     models: int
     out_dir: Path
+    warnings: list[str] = field(default_factory=list)
 
 
 def build(config: Config, *, force: bool = False) -> BuildResult:
     """Run the full pipeline and write the graph snapshot.
 
-    With ``force=False``, tasks whose ``source_file`` + ``source_hash``
-    match the parse cache are reused verbatim instead of re-parsed.
+    With ``force=False``, tasks whose source hash and parser/metadata/config
+    fingerprint match the parse cache are reused instead of re-parsed.
     """
     db_path = config.output_dir / "rockdata.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     metadata = load_metadata_files(config.metadata_files, config.defaults)
+    schedule_errors: list[str] = []
     tasks = discover_tasks(
         config.dataworks_dirs,
         skip_path_parts=config.skip_path_parts,
         default_datasource=config.defaults.datasource,
+        errors=schedule_errors,
     )
+    warnings = [*metadata.errors, *schedule_errors]
     table_schemas = {
         key: [column.name for column in meta.columns]
         for key, meta in metadata.tables.items()
@@ -94,11 +135,13 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
     cache: dict[str, tuple[str, str]] = {} if force else read_source_cache(db_path)
     parsed_by_task: dict[str, ParsedTask] = {}
     fresh_cache: dict[str, tuple[str, str]] = {}
+    fingerprint = _parse_fingerprint(config, table_schemas)
     tasks_parsed = 0
     tasks_reused = 0
     for task in tasks:
+        cache_hash = _cache_hash(task.source_hash, fingerprint)
         cached = cache.get(task.source_file)
-        if cached is not None and cached[0] == task.source_hash:
+        if cached is not None and cached[0] == cache_hash:
             parsed_by_task[task.task_id] = parsed_from_json(cached[1])
             fresh_cache[task.source_file] = cached
             tasks_reused += 1
@@ -111,7 +154,7 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
             )
             parsed_by_task[task.task_id] = parsed
             fresh_cache[task.source_file] = (
-                task.source_hash,
+                cache_hash,
                 parsed_to_json(parsed),
             )
             tasks_parsed += 1
@@ -203,7 +246,10 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
             columns=columns,
             closed_models=closed_models,
         ),
-        meta={"schema_version": SCHEMA_VERSION},
+        meta={
+            "schema_version": SCHEMA_VERSION,
+            "build_warnings": json.dumps(warnings, ensure_ascii=False),
+        },
     )
     write_source_cache(db_path, fresh_cache)
     # Offline reports (self-contained HTML force-directed views + markdown)
@@ -223,6 +269,7 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         unparsed=len(unparsed),
         models=len(models_by_table),
         out_dir=config.output_dir,
+        warnings=warnings,
     )
 
 
@@ -379,13 +426,14 @@ def _assemble_tables_columns(
         ordinal = 0
         if meta is not None:
             for column in meta.columns:
-                if column.name.lower() in known:
+                normalized_name = normalize_identifier(column.name)
+                if normalized_name in known:
                     continue
-                known.add(column.name.lower())
+                known.add(normalized_name)
                 columns.append(
                     ColumnRow(
                         table_id=key,
-                        column_name=column.name,
+                        column_name=normalized_name,
                         data_type=column.type,
                         ordinal=ordinal,
                         description=column.comment,
@@ -400,19 +448,28 @@ def _assemble_tables_columns(
         for edge in parsed.column_lineage:
             inferred.setdefault(str(edge.from_table), set()).add(edge.from_column)
             inferred.setdefault(str(edge.to_table), set()).add(edge.to_column)
+    column_counts: dict[str, int] = {}
+    for column in columns:
+        column_counts[column.table_id] = column_counts.get(column.table_id, 0) + 1
     for key in sorted(inferred):
         meta = metadata_tables.get(key)
-        known = {c.name.lower() for c in meta.columns} if meta is not None else set()
-        appended = sorted(name for name in inferred[key] if name.lower() not in known)
+        known = (
+            {normalize_identifier(c.name) for c in meta.columns}
+            if meta is not None
+            else set()
+        )
+        appended = sorted(
+            name for name in inferred[key] if normalize_identifier(name) not in known
+        )
         if not appended:
             continue
-        existing = [c for c in columns if c.table_id == key]
-        ordinal = len(existing)
+        ordinal = column_counts.get(key, 0)
         for name in appended:
+            normalized_name = normalize_identifier(name)
             columns.append(
                 ColumnRow(
                     table_id=key,
-                    column_name=name,
+                    column_name=normalized_name,
                     data_type="",
                     ordinal=ordinal,
                     description="",
@@ -430,7 +487,10 @@ def _assemble_lineage(
 ) -> tuple[list[TableLineageRow], list[ColumnLineageRow]]:
     """Flatten parsed table/column lineage into snapshot rows."""
     table_lineage: list[TableLineageRow] = []
-    column_lineage: list[ColumnLineageRow] = []
+    # The SQLite identity is endpoint + task + source. Multiple statements can
+    # legitimately transform the same endpoint in different ways, so retain
+    # their distinct expressions on one row instead of violating uniqueness.
+    expressions: dict[tuple[str, str, str, str, str, str], list[str]] = {}
     for task in sorted(tasks, key=lambda t: t.task_id):
         parsed = parsed_by_task[task.task_id]
         for source, target in parsed.table_lineage:
@@ -444,29 +504,42 @@ def _assemble_lineage(
                 )
             )
         for edge in parsed.column_lineage:
-            column_lineage.append(
-                ColumnLineageRow(
-                    from_table_id=str(edge.from_table),
-                    from_column=edge.from_column,
-                    to_table_id=str(edge.to_table),
-                    to_column=edge.to_column,
-                    task_id=task.task_id,
-                    expression=edge.expression,
-                    source="parsed",
-                    verification="unverified",
-                )
+            key = (
+                str(edge.from_table),
+                edge.from_column,
+                str(edge.to_table),
+                edge.to_column,
+                task.task_id,
+                "parsed",
             )
+            bucket = expressions.setdefault(key, [])
+            if edge.expression not in bucket:
+                bucket.append(edge.expression)
+    column_lineage = [
+        ColumnLineageRow(
+            from_table_id=key[0],
+            from_column=key[1],
+            to_table_id=key[2],
+            to_column=key[3],
+            task_id=key[4],
+            expression=";\n".join(expressions[key]),
+            source=key[5],
+            verification="unverified",
+        )
+        for key in sorted(expressions)
+    ]
+    table_lineage = list(
+        {
+            (
+                row.from_table_id,
+                row.to_table_id,
+                row.task_id,
+                row.source,
+            ): row
+            for row in table_lineage
+        }.values()
+    )
     table_lineage.sort(
         key=lambda l: (l.from_table_id, l.to_table_id, l.task_id, l.source)
-    )
-    column_lineage.sort(
-        key=lambda l: (
-            l.from_table_id,
-            l.from_column,
-            l.to_table_id,
-            l.to_column,
-            l.task_id,
-            l.source,
-        )
     )
     return table_lineage, column_lineage

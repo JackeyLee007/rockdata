@@ -49,6 +49,19 @@ def test_definition_mismatch_within_group():
     assert {"non_canonical", "definition_mismatch"} <= kinds
 
 
+def test_connected_canonical_and_synonym_groups_merge_transitively():
+    decl = CanonicalDecl("ds.cat.s.a.id", ["ds.cat.s.b.id"], "A 是标准")
+    synonym = SynonymGroup(["ds.cat.s.b.id", "ds.cat.s.c.id"], "B/C 同义")
+    cs = detect_conflicts(
+        parsed_relationships=[], human_relationships=[], canonical_decls=[decl],
+        synonym_groups=[synonym], column_expressions={},
+    )
+    assert not [c for c in cs if c.kind == "missing_canonical"]
+    non = [c for c in cs if c.kind == "non_canonical"]
+    assert {c.table_id for c in non} == {"ds.cat.s.b", "ds.cat.s.c"}
+    assert all(c.canonical_field == "ds.cat.s.a.id" for c in non)
+
+
 # --- build integration ---------------------------------------------------------
 
 

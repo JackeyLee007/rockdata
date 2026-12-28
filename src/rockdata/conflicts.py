@@ -176,7 +176,43 @@ def _field_groups(
             continue
         seen.add(frozenset(member_seen))
         groups.append(deduped)
-    return groups
+
+    # Connected declarations describe one semantic field group. Union by
+    # normalized field key, then retain first-seen member/group ordering.
+    parent: dict[str, str] = {}
+    display: dict[str, str] = {}
+    ordered_keys: list[str] = []
+
+    def _find(key: str) -> str:
+        parent.setdefault(key, key)
+        root = key
+        while parent[root] != root:
+            root = parent[root]
+        while parent[key] != key:
+            next_key = parent[key]
+            parent[key] = root
+            key = next_key
+        return root
+
+    def _union(left: str, right: str) -> None:
+        left_root, right_root = _find(left), _find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    for members in groups:
+        keys = [member.strip().lower() for member in members]
+        for member, key in zip(members, keys):
+            if key not in parent:
+                parent[key] = key
+                display[key] = member
+                ordered_keys.append(key)
+        for key in keys[1:]:
+            _union(keys[0], key)
+
+    merged: dict[str, list[str]] = {}
+    for key in ordered_keys:
+        merged.setdefault(_find(key), []).append(display[key])
+    return list(merged.values())
 
 
 def _group_canon(members: list[str], canonical_set: set[str]) -> str | None:

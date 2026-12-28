@@ -17,6 +17,7 @@ All processing is local and deterministic: no network or LLM calls.
 from __future__ import annotations
 
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from rockdata.ids import (
     TableId,
     field_key,
     model_name,
+    normalize_identifier,
     normalize_table_id,
     parse_field_ref,
 )
@@ -158,7 +160,7 @@ def _load_semantic(
                     f"{path}: {column_where}: expected a column name, got {column_ref!r}"
                 )
             key = field_key(
-                normalize_table_id(table_ref, defaults), column_ref.lower()
+                normalize_table_id(table_ref, defaults), normalize_identifier(column_ref)
             )
             overlay.column_descriptions[key] = (
                 _str(column_map.get("description"), path, f"{column_where}.description"),
@@ -444,10 +446,25 @@ def _write_models(
     column_descriptions = column_descriptions or {}
     canonical_fields = canonical_fields or set()
     models_by_table: dict[str, str] = {}
+    typed_rows: list[tuple[TableRow, list[ColumnRow]]] = []
+    model_owners: dict[str, str] = {}
     for row in sorted(tables, key=lambda t: t.table_id):
         typed = _typed_columns(columns, row.table_id)
         if not typed:
             continue
+        name = model_name(
+            TableId(row.datasource, row.catalog, row.schema_name, row.name)
+        )
+        owner = model_owners.get(name)
+        if owner is not None and owner != row.table_id:
+            raise ValueError(
+                f"Wren model name collision for {name!r}: "
+                f"{owner} and {row.table_id}; use distinct schema/table names"
+            )
+        model_owners[name] = row.table_id
+        typed_rows.append((row, typed))
+
+    for row, typed in typed_rows:
         column_entries = []
         for column in typed:
             key = f"{row.table_id}.{column.column_name}".lower()
@@ -516,6 +533,15 @@ def _write_project(out: Path, config) -> None:
     )
 
 
+def _reset_generated_dir(out: Path) -> None:
+    """Remove one generated/effective tree, never the semantic overlay."""
+    if out.name == "overlay":
+        raise ValueError(f"refusing to clean semantic overlay directory: {out}")
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True, exist_ok=True)
+
+
 def write_generated_mdl(
     generated_dir: Path,
     *,
@@ -533,6 +559,7 @@ def write_generated_mdl(
     written verbatim under ``cubes/<name>/metadata.yml``.
     """
     out = Path(generated_dir)
+    _reset_generated_dir(out)
     _write_project(out, config)
     _write_models(out, tables, columns)
     _write_relationships(out, relationships)
@@ -571,6 +598,7 @@ def write_effective_mdl(
     ] + human_relationships
 
     effective_dir = out_dir / "mdl" / "effective"
+    _reset_generated_dir(effective_dir)
     _write_project(effective_dir, config)
     canonical_fields = {decl.field.lower() for decl in overlay.canonical}
     models_by_table = _write_models(

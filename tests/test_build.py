@@ -1,8 +1,9 @@
 import json
 import sqlite3
+from dataclasses import replace
 
 from rockdata.build import build
-from rockdata.config import load_config
+from rockdata.config import ProjectDefaults, load_config
 
 
 def _make_project(tmp_path):
@@ -98,7 +99,7 @@ def test_intermediate_not_slot_and_unparsed_task_survives(tmp_path):
         ),
         encoding="utf-8",
     )
-    r = build(cfg)
+    build(cfg)
     c = sqlite3.connect(cfg.output_dir / "rockdata.db")
     assert c.execute(
         "select count(*) from task_slots where table_id like '%tmp_work'"
@@ -121,3 +122,88 @@ def test_intermediate_not_slot_and_unparsed_task_survives(tmp_path):
     )
     r2 = build(cfg, force=True)
     assert r2.unparsed == 1 and r2.tasks == 2
+
+
+def test_multi_insert_preserves_distinct_expressions_without_duplicates(tmp_path):
+    cfg = _make_project(tmp_path)
+    path = tmp_path / "dw" / "a.schedule.json"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "INSERT OVERWRITE TABLE dwd.a SELECT id, amt FROM ods.b",
+            "INSERT INTO dwd.a SELECT amt AS amt FROM ods.b;"
+            " INSERT INTO dwd.a SELECT amt * 2 AS amt FROM ods.b;"
+            " INSERT INTO dwd.a SELECT amt AS amt FROM ods.b",
+        ),
+        encoding="utf-8",
+    )
+
+    build(cfg)
+    conn = sqlite3.connect(cfg.output_dir / "rockdata.db")
+    rows = conn.execute(
+        "SELECT expression FROM column_lineage"
+        " WHERE task_id='t1' AND from_column='amt' AND to_column='amt'"
+    ).fetchall()
+    assert len(rows) == 1
+    expressions = rows[0][0].split(";\n")
+    assert len(expressions) == 2
+    assert any(expr.endswith("* 2") for expr in expressions)
+    assert any(not expr.endswith("* 2") for expr in expressions)
+
+
+def test_metadata_change_invalidates_incremental_parse_cache(tmp_path):
+    cfg = _make_project(tmp_path)
+    path = tmp_path / "dw" / "a.schedule.json"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "INSERT OVERWRITE TABLE dwd.a SELECT id, amt FROM ods.b",
+            "CREATE TABLE dwd.a AS SELECT * FROM ods.b",
+        ),
+        encoding="utf-8",
+    )
+    meta = tmp_path / "meta.sql"
+    meta.write_text(
+        "CREATE TABLE ods.b (id BIGINT);"
+        + meta.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    build(cfg)
+    conn = sqlite3.connect(cfg.output_dir / "rockdata.db")
+    assert conn.execute(
+        "SELECT COUNT(*) FROM column_lineage WHERE task_id='t1' AND to_column='amt'"
+    ).fetchone()[0] == 0
+    conn.close()
+
+    meta.write_text(
+        meta.read_text(encoding="utf-8").replace(
+            "CREATE TABLE ods.b (id BIGINT)",
+            "CREATE TABLE ods.b (id BIGINT, amt DECIMAL(18,2))",
+        ),
+        encoding="utf-8",
+    )
+    result = build(cfg)
+    assert result.tasks_parsed == 2 and result.tasks_reused == 0
+    conn = sqlite3.connect(cfg.output_dir / "rockdata.db")
+    assert conn.execute(
+        "SELECT COUNT(*) FROM column_lineage WHERE task_id='t1' AND to_column='amt'"
+    ).fetchone()[0] == 1
+
+
+def test_defaults_and_dialect_invalidate_incremental_parse_cache(tmp_path):
+    cfg = _make_project(tmp_path)
+    build(cfg)
+
+    changed_defaults = replace(
+        cfg, defaults=ProjectDefaults("ds2", "cat2", "default")
+    )
+    result = build(changed_defaults)
+    assert result.tasks_parsed == 2 and result.tasks_reused == 0
+    conn = sqlite3.connect(cfg.output_dir / "rockdata.db")
+    assert conn.execute(
+        "SELECT COUNT(*) FROM tables WHERE table_id LIKE 'ds2.cat2.%'"
+    ).fetchone()[0] == result.tables
+    conn.close()
+
+    changed_dialect = replace(changed_defaults, sql_dialect="hive")
+    result = build(changed_dialect)
+    assert result.tasks_parsed == 2 and result.tasks_reused == 0
+    assert build(changed_dialect).tasks_reused == 2
