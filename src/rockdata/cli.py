@@ -14,6 +14,15 @@ import click
 
 from rockdata.build import build as build_project
 from rockdata.config import load_config
+from rockdata.query import (
+    QueryError,
+    lineage_field,
+    lineage_table,
+    show_field,
+    show_table,
+    show_task,
+    task_deps,
+)
 from rockdata.search import search as run_search
 from rockdata.semantic import pending_semantics
 
@@ -28,6 +37,21 @@ _CONFLICT_FIELDS = (
     "evidence",
     "canonical_field",
 )
+
+
+def _print_json(payload: object) -> None:
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+
+
+def _query_config(config_path: Path):
+    """Load the project config and verify the snapshot exists."""
+    config = load_config(config_path)
+    db_path = config.output_dir / "rockdata.db"
+    if not db_path.is_file():
+        raise click.ClickException(
+            f"snapshot not found: {db_path} (run 'rockdata build' first)"
+        )
+    return config
 
 
 @click.group()
@@ -198,3 +222,272 @@ def conflict_list(config_path: Path, kind: str | None, as_json: bool) -> None:
             click.echo(f"    evidence: {row['evidence']}")
         if row["canonical_field"]:
             click.echo(f"    canonical: {row['canonical_field']}")
+
+
+@main.group()
+def table() -> None:
+    """Inspect tables and their columns."""
+
+
+@table.command("show")
+@click.argument("table_ref")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def table_show(table_ref: str, config_path: Path, as_json: bool) -> None:
+    """Show a table with its columns, producing and consuming tasks."""
+    config = _query_config(config_path)
+    try:
+        result = show_table(config.output_dir, table_ref, config.defaults)
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    t = result["table"]
+    click.echo(f"table: {t['table_id']}")
+    if t["description"]:
+        click.echo(f"  description: {t['description']}")
+    click.echo(f"  columns ({len(result['columns'])}):")
+    for col in result["columns"]:
+        suffix = " (canonical)" if col["is_canonical"] else ""
+        click.echo(f"    - {col['column_name']} {col['data_type']}{suffix}")
+    for label, key in (
+        ("producing tasks", "producing_tasks"),
+        ("consuming tasks", "consuming_tasks"),
+    ):
+        tasks = result[key]
+        if tasks:
+            names = ", ".join(f"{t['task_id']} ({t['task_name']})" for t in tasks)
+            click.echo(f"  {label}: {names}")
+        else:
+            click.echo(f"  {label}: none")
+
+
+@main.group()
+def field() -> None:
+    """Inspect fields (columns) and their semantics."""
+
+
+@field.command("show")
+@click.argument("field_ref")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def field_show(field_ref: str, config_path: Path, as_json: bool) -> None:
+    """Show a field (table.column) with description and conflicts."""
+    config = _query_config(config_path)
+    try:
+        result = show_field(config.output_dir, field_ref, config.defaults)
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    f = result["field"]
+    click.echo(f"field: {f['field']}")
+    click.echo(f"  type: {f['data_type'] or 'unknown'}")
+    if f["description"]:
+        click.echo(f"  description: {f['description']} [{f['description_source']}]")
+    if f["is_canonical"]:
+        click.echo("  canonical: yes")
+    conflicts = result["conflicts"]
+    if conflicts:
+        click.echo(f"  conflicts ({len(conflicts)}):")
+        for cf in conflicts:
+            click.echo(f"    - [{cf['kind']}] {cf['summary']}")
+    else:
+        click.echo("  conflicts: none")
+
+
+@main.group()
+def lineage() -> None:
+    """Traverse table- and field-level lineage."""
+
+
+def _echo_lineage(result: dict, *, is_field: bool) -> None:
+    click.echo(f"root: {result['root']}")
+    for label in ("upstream", "downstream"):
+        edges = result[label]
+        if not edges:
+            click.echo(f"{label}: none")
+            continue
+        click.echo(f"{label} ({len(edges)}):")
+        for e in edges:
+            if is_field:
+                click.echo(
+                    f"  [hop {e['hop']}] {e['from_field']} -> {e['to_field']}"
+                    f" (task {e['task_id']} {e['task_name'] or ''})"
+                )
+                if e["expression"]:
+                    click.echo(f"      expression: {e['expression']}")
+            else:
+                click.echo(
+                    f"  [hop {e['hop']}] {e['from_table_id']} -> {e['to_table_id']}"
+                    f" (task {e['task_id']} {e['task_name'] or ''})"
+                )
+
+
+@lineage.command("table")
+@click.argument("table_ref")
+@click.option("--up", type=int, default=1, show_default=True, help="Upstream hops.")
+@click.option("--down", type=int, default=1, show_default=True, help="Downstream hops.")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def lineage_table_cmd(
+    table_ref: str, up: int, down: int, config_path: Path, as_json: bool
+) -> None:
+    """Show table-level lineage around TABLE_REF."""
+    config = _query_config(config_path)
+    try:
+        result = lineage_table(config.output_dir, table_ref, config.defaults, up=up, down=down)
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    _echo_lineage(result, is_field=False)
+
+
+@lineage.command("field")
+@click.argument("field_ref")
+@click.option("--up", type=int, default=1, show_default=True, help="Upstream hops.")
+@click.option("--down", type=int, default=1, show_default=True, help="Downstream hops.")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def lineage_field_cmd(
+    field_ref: str, up: int, down: int, config_path: Path, as_json: bool
+) -> None:
+    """Show field-level lineage around FIELD_REF (table.column)."""
+    config = _query_config(config_path)
+    try:
+        result = lineage_field(config.output_dir, field_ref, config.defaults, up=up, down=down)
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    _echo_lineage(result, is_field=True)
+
+
+@main.group()
+def task() -> None:
+    """Inspect tasks, their slots and dependencies."""
+
+
+@task.command("show")
+@click.argument("task_id")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def task_show(task_id: str, config_path: Path, as_json: bool) -> None:
+    """Show a task with its input/output slots and dependencies."""
+    config = _query_config(config_path)
+    try:
+        result = show_task(config.output_dir, task_id)
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    t = result["task"]
+    click.echo(f"task: {t['task_id']} ({t['name']})")
+    for label, key in (("inputs", "input_slots"), ("outputs", "output_slots")):
+        slots = result[key]
+        if slots:
+            click.echo(f"  {label} ({len(slots)}):")
+            for s in slots:
+                upstream = f" <- {s['upstream_task_id']}" if s["upstream_task_id"] else ""
+                click.echo(f"    - {s['table_id']}{upstream}")
+        else:
+            click.echo(f"  {label}: none")
+    deps = result["deps"]
+    for label in ("upstream", "downstream"):
+        edges = deps[label]
+        if edges:
+            names = ", ".join(
+                f"{e['from_task_id']} -> {e['to_task_id']} ({e['dep_type']})" for e in edges
+            )
+            click.echo(f"  deps {label}: {names}")
+        else:
+            click.echo(f"  deps {label}: none")
+
+
+@task.command("deps")
+@click.argument("task_id")
+@click.option("--up", type=int, default=1, show_default=True, help="Upstream hops.")
+@click.option("--down", type=int, default=1, show_default=True, help="Downstream hops.")
+@click.option(
+    "--direction",
+    type=click.Choice(["both", "up", "down"]),
+    default="both",
+    show_default=True,
+    help="Traversal direction.",
+)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def task_deps_cmd(
+    task_id: str, up: int, down: int, direction: str, config_path: Path, as_json: bool
+) -> None:
+    """Show task dependency edges around TASK_ID up/down N hops."""
+    config = _query_config(config_path)
+    try:
+        result = task_deps(
+            config.output_dir, task_id, up=up, down=down, direction=direction
+        )
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    click.echo(f"root: {result['root']}")
+    for label in ("upstream", "downstream"):
+        edges = result[label]
+        if not edges:
+            click.echo(f"{label}: none")
+            continue
+        click.echo(f"{label} ({len(edges)}):")
+        for e in edges:
+            click.echo(
+                f"  [hop {e['hop']}] {e['from_task_id']} -> {e['to_task_id']}"
+                f" ({e['dep_type']})"
+            )
