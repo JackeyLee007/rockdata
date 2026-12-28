@@ -14,6 +14,7 @@ import click
 
 from rockdata.build import build as build_project
 from rockdata.config import load_config
+from rockdata.search import search as run_search
 from rockdata.semantic import pending_semantics
 
 _CONFLICT_FIELDS = (
@@ -61,6 +62,46 @@ def build(config_path: Path, force: bool) -> None:
     click.echo(f"task deps: {result.task_deps}, conflicts: {result.conflicts}")
     click.echo(f"models: {result.models}")
     click.echo(f"snapshot written: {db_path}")
+
+
+@main.command()
+@click.argument("query")
+@click.option(
+    "--limit",
+    type=int,
+    default=20,
+    show_default=True,
+    help="Maximum number of results.",
+)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print results as JSON.")
+def search(query: str, limit: int, config_path: Path, as_json: bool) -> None:
+    """Search tasks, tables, columns and models by name or full text."""
+    config = load_config(config_path)
+    db_path = config.output_dir / "rockdata.db"
+    if not db_path.is_file():
+        raise click.ClickException(
+            f"snapshot not found: {db_path} (run 'rockdata build' first)"
+        )
+    results = run_search(config.output_dir, query, limit)
+    if as_json:
+        click.echo(json.dumps(results, ensure_ascii=False, indent=2))
+        return
+    if not results:
+        click.echo("no matches")
+        return
+    for row in results:
+        click.echo(f"[{row['kind']}] {row['key']}")
+        if row["name"] and row["name"] != row["key"]:
+            click.echo(f"    name: {row['name']}")
+        click.echo(f"    {row['snippet']}")
 
 
 @main.group()

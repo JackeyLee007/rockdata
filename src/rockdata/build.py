@@ -9,7 +9,9 @@ overlay from ``out_dir/mdl/overlay`` (never written by the build), merges
 its descriptions (source ``llm``/``human``) into the table/column and
 column-lineage rows — overriding metadata-derived descriptions — writes
 the generated and effective Wren MDL layers under ``out_dir/mdl``, detects
-semantic conflicts and marks canonical fields. Parsing is deterministic and
+semantic conflicts and marks canonical fields, and finally builds the FTS5
+search documents from the merged rows (plus the closed models) into the
+snapshot's ``search_index``. Parsing is deterministic and
 fully local: no network or LLM calls happen here.
 
 Three logical stores stay separate in the output database (see
@@ -44,7 +46,8 @@ from rockdata.models import (
     UnparsedRow,
 )
 from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
-from rockdata.semantic import apply_semantic_overlay
+from rockdata.search import build_search_docs
+from rockdata.semantic import DESCRIBED_SOURCES, apply_semantic_overlay
 from rockdata.store import SCHEMA_VERSION, read_source_cache, write_snapshot, write_source_cache
 
 
@@ -141,7 +144,7 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         if table.table_id in typed_tables
     }
     parsed_relationships = relationships_from_parsed(parsed_by_task, models_by_table)
-    write_effective_mdl(
+    effective = write_effective_mdl(
         config.output_dir,
         config=config,
         tables=tables,
@@ -149,6 +152,15 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         relationships=parsed_relationships,
         overlay=overlay,
     )
+
+    # Closed models: models whose table description carries human/LLM
+    # semantics; they get an extra FTS "model" document.
+    closed_models = {
+        effective.models[table.table_id]: table.description
+        for table in tables
+        if table.table_id in effective.models
+        and table.description_source in DESCRIBED_SOURCES
+    }
 
     column_expressions: dict[str, list[str]] = {}
     for edge in column_lineage:
@@ -184,7 +196,12 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         column_lineage=column_lineage,
         conflicts=conflicts,
         unparsed=unparsed,
-        search_docs=[],
+        search_docs=build_search_docs(
+            tasks=tasks,
+            tables=tables,
+            columns=columns,
+            closed_models=closed_models,
+        ),
         meta={"schema_version": SCHEMA_VERSION},
     )
     write_source_cache(db_path, fresh_cache)
