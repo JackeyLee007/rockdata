@@ -5,7 +5,9 @@ load text metadata, parse each task's SQL (with an incremental parse cache
 keyed by source file + content hash), derive task slots and dependencies,
 assemble the table/column nodes from parsed lineage plus metadata, and
 write everything into one SQLite snapshot. It also loads the semantic
-overlay from ``out_dir/mdl/overlay`` (never written by the build), writes
+overlay from ``out_dir/mdl/overlay`` (never written by the build), merges
+its descriptions (source ``llm``/``human``) into the table/column and
+column-lineage rows — overriding metadata-derived descriptions — writes
 the generated and effective Wren MDL layers under ``out_dir/mdl``, detects
 semantic conflicts and marks canonical fields. Parsing is deterministic and
 fully local: no network or LLM calls happen here.
@@ -42,6 +44,7 @@ from rockdata.models import (
     UnparsedRow,
 )
 from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
+from rockdata.semantic import apply_semantic_overlay
 from rockdata.store import SCHEMA_VERSION, read_source_cache, write_snapshot, write_source_cache
 
 
@@ -126,6 +129,11 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
 
     # --- semantic overlay, MDL layers and conflicts --------------------------
     overlay = load_overlay(config.output_dir / "mdl" / "overlay", config.defaults)
+    # Merge overlay descriptions (source llm/human) into the assembled rows
+    # before MDL generation, effective merge, conflicts and the snapshot.
+    tables, columns, column_lineage = apply_semantic_overlay(
+        tables=tables, columns=columns, column_lineage=column_lineage, overlay=overlay
+    )
     typed_tables = {column.table_id for column in columns if column.data_type}
     models_by_table = {
         table.table_id: model_name(table_id_from_str(table.table_id))

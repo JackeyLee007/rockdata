@@ -14,6 +14,7 @@ import click
 
 from rockdata.build import build as build_project
 from rockdata.config import load_config
+from rockdata.semantic import pending_semantics
 
 _CONFLICT_FIELDS = (
     "id",
@@ -60,6 +61,43 @@ def build(config_path: Path, force: bool) -> None:
     click.echo(f"task deps: {result.task_deps}, conflicts: {result.conflicts}")
     click.echo(f"models: {result.models}")
     click.echo(f"snapshot written: {db_path}")
+
+
+@main.group()
+def semantic() -> None:
+    """Semantic completion helpers (overlay pending items)."""
+
+
+@semantic.command("pending")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option(
+    "--tables",
+    "table_patterns",
+    multiple=True,
+    required=True,
+    help="fnmatch pattern of tables to inspect (repeatable); matched against"
+    " the 4-part table id, schema.table and catalog.schema.table.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print as JSON (default).")
+def semantic_pending(
+    config_path: Path, table_patterns: tuple[str, ...], as_json: bool
+) -> None:
+    """List missing semantics (descriptions/transform notes) for given tables."""
+    config = load_config(config_path)
+    db_path = config.output_dir / "rockdata.db"
+    if not db_path.is_file():
+        raise click.ClickException(
+            f"snapshot not found: {db_path} (run 'rockdata build' first)"
+        )
+    result = pending_semantics(config.output_dir, config.defaults, list(table_patterns))
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 @main.group()
