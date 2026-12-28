@@ -113,3 +113,114 @@ class ParsedTask:
     statements_total: int
     statements_failed: int
     unparsed_reason: str | None
+
+
+# --- SQLite store row records (graph snapshot) -------------------------------
+
+
+@dataclass
+class SlotRow:
+    """One row of the ``task_slots`` table (a task's input or output table)."""
+
+    task_id: str
+    slot_type: str
+    table_id: str
+    upstream_task_id: str | None
+    is_intermediate: bool = False
+    ordinal: int = 0
+
+
+@dataclass
+class TaskDepRow:
+    """One scheduling/data dependency edge between two tasks."""
+
+    from_task_id: str
+    to_task_id: str
+    dep_type: str
+
+
+@dataclass
+class TableRow:
+    """One row of the ``tables`` table (lineage graph node)."""
+
+    table_id: str
+    datasource: str
+    catalog: str
+    schema_name: str
+    name: str
+    is_intermediate: bool = False
+    description: str = ""
+    description_source: str = ""
+
+
+@dataclass
+class ColumnRow:
+    """One row of the ``columns`` table (a field of a table)."""
+
+    table_id: str
+    column_name: str
+    data_type: str = ""
+    ordinal: int = 0
+    description: str = ""
+    description_source: str = ""
+    is_canonical: bool = False
+
+
+@dataclass
+class TableLineageRow:
+    """One table-level lineage edge."""
+
+    from_table_id: str
+    to_table_id: str
+    task_id: str
+    source: str = "parsed"
+    verification: str = "unverified"
+
+
+@dataclass
+class ColumnLineageRow:
+    """One column-level lineage edge, optionally with the producing SQL expression."""
+
+    from_table_id: str
+    from_column: str
+    to_table_id: str
+    to_column: str
+    task_id: str
+    expression: str = ""
+    expr_description: str = ""
+    expr_description_source: str = ""
+    source: str = "parsed"
+    verification: str = "unverified"
+
+
+@dataclass
+class ConflictRow:
+    """One detected semantic conflict between fields."""
+
+    kind: str
+    table_id: str = ""
+    column_name: str = ""
+    related_table_id: str = ""
+    related_column: str = ""
+    summary: str = ""
+    evidence: str = ""
+    canonical_field: str | None = None
+
+
+@dataclass
+class UnparsedRow:
+    """A task whose SQL could not be parsed, kept for reporting."""
+
+    task_id: str
+    source_file: str
+    reason: str
+
+
+@dataclass
+class SearchDoc:
+    """One document in the FTS5 ``search_index``."""
+
+    kind: str
+    key: str
+    name: str
+    body: str
