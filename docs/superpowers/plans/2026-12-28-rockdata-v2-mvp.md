@@ -177,13 +177,13 @@ def test_discovers_task_content_and_artifacts(tmp_path):
             "script": {"language": "spark-sql", "content": "INSERT OVERWRITE TABLE dwd.a SELECT id FROM ods.b"},
             "inputs": {"nodeOutputs": [{"data": "p.up_out"}]},
             "outputs": {"nodeOutputs": [{"data": "p.t1_out"}]}}
-    _write_schedule(tmp_path, "DATAWORKS_PROJECT/业务流程/x/t1.schedule.json", node)
+    p = _write_schedule(tmp_path, "DATAWORKS_PROJECT/业务流程/x/t1.schedule.json", node)
     tasks = discover_tasks([tmp_path])
     assert len(tasks) == 1
     t = tasks[0]
     assert t.task_id == "101" and t.name == "t1" and t.datasource == "emr_ds"
     assert t.scheduled_inputs == ["p.up_out"] and t.scheduled_outputs == ["p.t1_out"]
-    assert t.source_hash == hashlib.sha256(t.sql.encode()).hexdigest()
+    assert t.source_hash == hashlib.sha256((p.read_text(encoding="utf-8") + "\n" + t.sql).encode()).hexdigest()
 
 def test_falls_back_to_sibling_sql_file_and_skips_void_flow(tmp_path):
     node = {"id": "102", "name": "t2", "script": {"language": "spark-sql", "content": ""}, "inputs": {}, "outputs": {}}
