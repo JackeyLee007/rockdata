@@ -14,6 +14,7 @@ import click
 
 from rockdata.build import build as build_project
 from rockdata.config import load_config
+from rockdata.export import export_cypher, export_json
 from rockdata.query import (
     QueryError,
     lineage_field,
@@ -532,6 +533,39 @@ def mdl_join(table_a: str, table_b: str, config_path: Path, as_json: bool) -> No
         click.echo(
             f"  - {rel['name']} [{rel['join_type']}] {rel['condition']}"
         )
+
+
+@main.command()
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["cypher", "json", "all"]),
+    default="all",
+    show_default=True,
+    help="Export target format.",
+)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print exported paths as JSON.")
+def export(fmt: str, config_path: Path, as_json: bool) -> None:
+    """Export the graph snapshot to Neo4j Cypher and/or JSON files."""
+    config = _query_config(config_path)
+    paths: list[Path] = []
+    if fmt in ("json", "all"):
+        paths.append(export_json(config.output_dir))
+    if fmt in ("cypher", "all"):
+        paths.extend(export_cypher(config.output_dir))
+    if as_json:
+        click.echo(json.dumps([str(p) for p in paths], ensure_ascii=False, indent=2))
+        return
+    for p in paths:
+        click.echo(f"export written: {p}")
 
 
 @main.command()
