@@ -4,7 +4,10 @@
 load text metadata, parse each task's SQL (with an incremental parse cache
 keyed by source file + content hash), derive task slots and dependencies,
 assemble the table/column nodes from parsed lineage plus metadata, and
-write everything into one SQLite snapshot. Parsing is deterministic and
+write everything into one SQLite snapshot. It also loads the semantic
+overlay from ``out_dir/mdl/overlay`` (never written by the build), writes
+the generated and effective Wren MDL layers under ``out_dir/mdl``, detects
+semantic conflicts and marks canonical fields. Parsing is deterministic and
 fully local: no network or LLM calls happen here.
 
 Three logical stores stay separate in the output database (see
@@ -23,7 +26,9 @@ from pathlib import Path
 from rockdata.adapters.dataworks import discover_tasks
 from rockdata.adapters.metadata import load_metadata_files
 from rockdata.config import Config
-from rockdata.ids import TableId, is_intermediate_table
+from rockdata.conflicts import canonical_field_set, detect_conflicts
+from rockdata.ids import TableId, is_intermediate_table, model_name, table_id_from_str
+from rockdata.mdl import load_overlay, relationships_from_parsed, write_effective_mdl
 from rockdata.models import (
     ColumnLineageRow,
     ColumnRow,
@@ -119,6 +124,47 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         if parsed_by_task[task.task_id].unparsed_reason
     ]
 
+    # --- semantic overlay, MDL layers and conflicts --------------------------
+    overlay = load_overlay(config.output_dir / "mdl" / "overlay", config.defaults)
+    typed_tables = {column.table_id for column in columns if column.data_type}
+    models_by_table = {
+        table.table_id: model_name(table_id_from_str(table.table_id))
+        for table in tables
+        if table.table_id in typed_tables
+    }
+    parsed_relationships = relationships_from_parsed(parsed_by_task, models_by_table)
+    write_effective_mdl(
+        config.output_dir,
+        config=config,
+        tables=tables,
+        columns=columns,
+        relationships=parsed_relationships,
+        overlay=overlay,
+    )
+
+    column_expressions: dict[str, list[str]] = {}
+    for edge in column_lineage:
+        if not edge.expression:
+            continue
+        column_expressions.setdefault(
+            f"{edge.to_table_id}.{edge.to_column}", []
+        ).append(edge.expression)
+    conflicts = detect_conflicts(
+        parsed_relationships=parsed_relationships,
+        human_relationships=overlay.human_relationships,
+        canonical_decls=overlay.canonical,
+        synonym_groups=overlay.synonyms,
+        column_expressions=column_expressions,
+    )
+
+    canonical_fields = {
+        field.lower()
+        for field in canonical_field_set(overlay.canonical, overlay.synonyms)
+    }
+    for column in columns:
+        if f"{column.table_id}.{column.column_name}".lower() in canonical_fields:
+            column.is_canonical = True
+
     write_snapshot(
         db_path,
         tasks=tasks,
@@ -128,7 +174,7 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         columns=columns,
         table_lineage=table_lineage,
         column_lineage=column_lineage,
-        conflicts=[],
+        conflicts=conflicts,
         unparsed=unparsed,
         search_docs=[],
         meta={"schema_version": SCHEMA_VERSION},
@@ -144,9 +190,9 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         table_edges=len(table_lineage),
         column_edges=len(column_lineage),
         task_deps=len(task_deps),
-        conflicts=0,
+        conflicts=len(conflicts),
         unparsed=len(unparsed),
-        models=0,
+        models=len(models_by_table),
         out_dir=config.output_dir,
     )
 
