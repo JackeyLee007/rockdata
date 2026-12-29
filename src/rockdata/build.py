@@ -64,7 +64,7 @@ from rockdata.store import (
     write_source_cache,
 )
 
-_PARSE_CACHE_VERSION = "2"
+_PARSE_CACHE_VERSION = "3"
 
 
 def _parse_fingerprint(

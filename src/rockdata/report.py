@@ -659,6 +659,7 @@ window.ROCKDATA = __DATA_JSON__;
     if (!g._adj) {
       var up = {}, down = {};
       g.edges.forEach(function (e) {
+        if (e.kind === "member") { return; }
         if (!down[e.source]) { down[e.source] = []; }
         down[e.source].push(e.target);
         if (!up[e.target]) { up[e.target] = []; }
@@ -685,6 +686,8 @@ window.ROCKDATA = __DATA_JSON__;
     var dragging = null, dragStart = null, dragMoved = 0;
     var panning = null;
     var hover = null;
+    var lastClick = { id: null, time: 0 };
+    var DOUBLE_CLICK_MS = 450;
 
     function nodeRadius(node) {
       return (node.kind === "field" ? 3 : 6) + Math.min(12, node.deg);
@@ -722,6 +725,7 @@ window.ROCKDATA = __DATA_JSON__;
       }
       mode = "overview";
       focusState = null;
+      lastClick.id = null; lastClick.time = 0;
       var full = kind === "task" ? getTaskGraph() : getLineageGraph(showFields);
       var capped = capGraph(full);
       setGraph(capped, capped.total);
@@ -738,7 +742,7 @@ window.ROCKDATA = __DATA_JSON__;
       note.textContent = "节点 " + nodes.length + " / 边 " + edges.length +
         (graphTotal ? "（共 " + graphTotal + " 个节点，仅显示度数最高的 " +
           nodes.length + " 个）" : "") +
-        " · 滚轮缩放，拖空白平移，点击节点看详情";
+        " · 滚轮缩放，拖空白平移，点击节点看详情，双击设为中心";
       notify();
     }
 
@@ -953,9 +957,20 @@ window.ROCKDATA = __DATA_JSON__;
     window.addEventListener("mouseup", function () {
       if (dragging) {
         if (dragMoved < 4) {
-          select(dragging);
-          if (mode === "focus" && focusState && dragging.id !== focusState.centerId) {
-            focusOn(dragging.id);
+          var clicked = dragging;
+          var now = Date.now();
+          if (lastClick.id === clicked.id && now - lastClick.time <= DOUBLE_CLICK_MS) {
+            lastClick.id = null;
+            lastClick.time = 0;
+            select(clicked);
+            focusOn(clicked.id);
+          } else {
+            lastClick.id = clicked.id;
+            lastClick.time = now;
+            select(clicked);
+            if (mode === "focus" && focusState && clicked.id !== focusState.centerId) {
+              expandFrom(clicked.id);
+            }
           }
         }
         dragging = null;
@@ -999,6 +1014,82 @@ window.ROCKDATA = __DATA_JSON__;
         focusOn(focusState.centerId, { skipHistory: true });
       }
     };
+
+    function cloneNode(n) {
+      return { id: n.id, label: n.label, kind: n.kind, ref: n.ref,
+               x: 0, y: 0, vx: 0, vy: 0, deg: 0 };
+    }
+
+    function renderFocus(selectId, fitCamera) {
+      var st = focusState;
+      var ids = Object.keys(st.included).filter(function (id) {
+        return id !== st.centerId;
+      });
+      ids.sort();
+      var focusNodes = [cloneNode(st.idx[st.centerId])];
+      var cols = { up: {}, down: {} };
+      var upCount = 0, downCount = 0;
+      ids.forEach(function (id) {
+        var n = cloneNode(st.idx[id]);
+        focusNodes.push(n);
+        var rec = st.info[id];
+        if (!rec) { return; }
+        if (rec.side === "up") { upCount += 1; }
+        else if (rec.side === "down") { downCount += 1; }
+        if (!cols[rec.side]) { cols[rec.side] = {}; }
+        if (!cols[rec.side][rec.hop]) { cols[rec.side][rec.hop] = []; }
+        cols[rec.side][rec.hop].push(n);
+      });
+      var focusEdges = st.full.edges.filter(function (e) {
+        return e.kind !== "member" && st.included[e.source] && st.included[e.target];
+      });
+      var centerNode = focusNodes[0];
+      centerNode.x = 0; centerNode.y = 0;
+      ["up", "down"].forEach(function (side) {
+        Object.keys(cols[side]).forEach(function (hopKey) {
+          var hop = parseInt(hopKey, 10);
+          var col = cols[side][hopKey];
+          col.sort(function (a, b) {
+            var la = String(a.label), lb = String(b.label);
+            if (la !== lb) { return la < lb ? -1 : 1; }
+            return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+          });
+          var m = col.length;
+          var x = side === "up" ? -hop * HOP_X : hop * HOP_X;
+          var gap = m > 1 ? Math.max(22, Math.min(Y_GAP, (view.h - 60) / (m - 1))) : 0;
+          var startY = -gap * (m - 1) / 2;
+          col.forEach(function (n, i) {
+            n.x = x;
+            n.y = startY + i * gap;
+          });
+        });
+      });
+
+      mode = "focus";
+      setGraph({ nodes: focusNodes, edges: focusEdges }, 0);
+      st.upCount = upCount;
+      st.downCount = downCount;
+      var minX = 0, maxX = 0, minY = 0, maxY = 0;
+      focusNodes.forEach(function (n) {
+        minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
+        minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
+      });
+      var fitW = Math.max(80, maxX - minX + 80);
+      var fitH = Math.max(80, maxY - minY + 80);
+      var fit = Math.min(1, (view.w - 40) / fitW, (view.h - 40) / fitH);
+      fit = Math.max(0.2, Math.min(4, fit));
+      if (fitCamera !== false) {
+        view.camera = { x: 0, y: 0, k: fit };
+      }
+      view.alpha = 0;
+      note.textContent = "聚焦：" + st.centerLabel + " · 上游 " + upCount +
+        " / 下游 " + downCount + " · 深度 " + st.depth + " 跳" +
+        (st.truncated ? "（另有 " + st.truncated + " 个节点超过上限 " + FOCUS_MAX + " 未显示）" : "") +
+        " · 单击节点展开一跳，双击设为中心，拖空白平移，滚轮缩放";
+      var target = (selectId && byId[selectId]) ? byId[selectId] : centerNode;
+      select(target);
+      notify();
+    }
 
     function focusOn(nodeId, opts) {
       opts = opts || {};
@@ -1054,76 +1145,39 @@ window.ROCKDATA = __DATA_JSON__;
       included[nodeId] = true;
       others.forEach(function (id) { included[id] = true; });
 
-      function cloneNode(n) {
-        return { id: n.id, label: n.label, kind: n.kind, ref: n.ref,
-                 x: 0, y: 0, vx: 0, vy: 0, deg: 0 };
-      }
-      var focusNodes = [cloneNode(centerOrig)];
-      var centerNode = focusNodes[0];
-      var cols = { up: {}, down: {} };
-      var upCount = 0, downCount = 0;
-      others.forEach(function (id) {
-        var n = cloneNode(idx[id]);
-        focusNodes.push(n);
-        var side = info[id].side;
-        var hop = info[id].hop;
-        if (side === "up") { upCount += 1; } else if (side === "down") { downCount += 1; }
-        if (!cols[side]) { cols[side] = {}; }
-        if (!cols[side][hop]) { cols[side][hop] = []; }
-        cols[side][hop].push(n);
-      });
-      var focusEdges = full.edges.filter(function (e) {
-        return included[e.source] && included[e.target];
-      });
-
-      centerNode.x = 0; centerNode.y = 0;
-      ["up", "down"].forEach(function (side) {
-        Object.keys(cols[side]).forEach(function (hopKey) {
-          var hop = parseInt(hopKey, 10);
-          var col = cols[side][hopKey];
-          col.sort(function (a, b) {
-            var la = String(a.label), lb = String(b.label);
-            if (la !== lb) { return la < lb ? -1 : 1; }
-            return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
-          });
-          var m = col.length;
-          var x = side === "up" ? -hop * HOP_X : hop * HOP_X;
-          var gap = m > 1 ? Math.max(22, Math.min(Y_GAP, (view.h - 60) / (m - 1))) : 0;
-          var startY = -gap * (m - 1) / 2;
-          col.forEach(function (n, i) {
-            n.x = x;
-            n.y = startY + i * gap;
-          });
-        });
-      });
-
       if (!opts.skipHistory) { history.push(snapshot()); }
-      mode = "focus";
-      setGraph({ nodes: focusNodes, edges: focusEdges }, 0);
+      lastClick.id = null; lastClick.time = 0;
       focusState = {
         centerId: nodeId,
         centerLabel: String(centerOrig.label || nodeId),
-        upCount: upCount,
-        downCount: downCount,
-        truncated: truncated
+        depth: depth,
+        truncated: truncated,
+        full: full,
+        idx: idx,
+        adj: adj,
+        info: info,
+        included: included
       };
-      var minX = 0, maxX = 0, minY = 0, maxY = 0;
-      focusNodes.forEach(function (n) {
-        minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
-        minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
-      });
-      var fitW = Math.max(80, maxX - minX + 80);
-      var fitH = Math.max(80, maxY - minY + 80);
-      var fit = Math.min(1, (view.w - 40) / fitW, (view.h - 40) / fitH);
-      fit = Math.max(0.2, Math.min(4, fit));
-      view.camera = { x: 0, y: 0, k: fit };
-      view.alpha = 0;
-      note.textContent = "聚焦：" + focusState.centerLabel + " · 上游 " + upCount +
-        " / 下游 " + downCount + " · 深度 " + depth + " 跳" +
-        (truncated ? "（另有 " + truncated + " 个节点超过上限 " + FOCUS_MAX + " 未显示）" : "") +
-        " · 点击邻居切换中心，拖空白平移，滚轮缩放";
-      select(centerNode);
-      notify();
+      renderFocus(nodeId, true);
+    }
+
+    function expandFrom(nodeId) {
+      if (!focusState) { return; }
+      var st = focusState;
+      var rec = st.info[nodeId];
+      if (!rec || (rec.side !== "up" && rec.side !== "down")) { return; }
+      var adjMap = rec.side === "up" ? st.adj.up : st.adj.down;
+      var nbrs = adjMap[nodeId] || [];
+      var count = Object.keys(st.included).length - 1;
+      for (var i = 0; i < nbrs.length; i++) {
+        var nid = nbrs[i];
+        if (st.included[nid] || !st.idx[nid]) { continue; }
+        if (count >= FOCUS_MAX) { st.truncated += 1; continue; }
+        st.included[nid] = true;
+        st.info[nid] = { hop: rec.hop + 1, side: rec.side };
+        count += 1;
+      }
+      renderFocus(nodeId, false);
     }
 
     view.focusOn = focusOn;
@@ -1131,8 +1185,8 @@ window.ROCKDATA = __DATA_JSON__;
       if (!history.length) { return; }
       var prev = history.pop();
       if (prev.showFields !== undefined) { showFields = prev.showFields; }
+      if (prev.depth !== undefined) { focusDepth = prev.depth; }
       if (prev.mode === "focus" && prev.focusId) {
-        focusDepth = prev.depth || focusDepth;
         focusOn(prev.focusId, { skipHistory: true });
       } else {
         showOverview({ skipHistory: true });
@@ -1173,12 +1227,41 @@ window.ROCKDATA = __DATA_JSON__;
 
   function detailTable(t) {
     var cols = [], ups = [], downs = [];
+    var seen = {};
     DATA.columns.forEach(function (c) {
       if (c.table_id === t.table_id) { cols.push(c); }
     });
     DATA.table_lineage.forEach(function (l) {
-      if (l.to_table_id === t.table_id) { ups.push(l.from_table_id + " ← " + l.task_id); }
-      if (l.from_table_id === t.table_id) { downs.push(l.to_table_id + " → " + l.task_id); }
+      if (l.to_table_id === t.table_id) {
+        var upKey = l.from_table_id + "|" + l.to_table_id + "|" + l.task_id;
+        if (!seen[upKey]) {
+          seen[upKey] = true;
+          ups.push(l.from_table_id + " ← " + l.task_id);
+        }
+      }
+      if (l.from_table_id === t.table_id) {
+        var downKey = l.from_table_id + "|" + l.to_table_id + "|" + l.task_id;
+        if (!seen[downKey]) {
+          seen[downKey] = true;
+          downs.push(l.to_table_id + " → " + l.task_id);
+        }
+      }
+    });
+    DATA.column_lineage.forEach(function (l) {
+      if (l.to_table_id === t.table_id) {
+        var upColKey = l.from_table_id + "|" + l.to_table_id + "|" + l.task_id;
+        if (!seen[upColKey]) {
+          seen[upColKey] = true;
+          ups.push(l.from_table_id + " ← " + l.task_id + "（字段血缘）");
+        }
+      }
+      if (l.from_table_id === t.table_id) {
+        var downColKey = l.from_table_id + "|" + l.to_table_id + "|" + l.task_id;
+        if (!seen[downColKey]) {
+          seen[downColKey] = true;
+          downs.push(l.to_table_id + " → " + l.task_id + "（字段血缘）");
+        }
+      }
     });
     var h = kv("table_id", t.table_id) + kv("数据源", t.datasource) +
       kv("库/Schema", t.schema_name) + kv("描述", t.description || "无") +
@@ -1198,18 +1281,32 @@ window.ROCKDATA = __DATA_JSON__;
   }
 
   function detailField(c) {
-    var exprs = [];
+    var ups = [], downs = [];
+    var seen = {};
     DATA.column_lineage.forEach(function (l) {
       if (l.to_table_id === c.table_id && l.to_column === c.column_name) {
-        exprs.push(l.from_table_id + "." + l.from_column +
-          (l.expression ? " = " + l.expression : ""));
+        var upKey = l.from_table_id + "." + l.from_column + "|" + l.expression;
+        if (!seen[upKey]) {
+          seen[upKey] = true;
+          ups.push(l.from_table_id + "." + l.from_column +
+            (l.expression ? " = " + l.expression : ""));
+        }
+      }
+      if (l.from_table_id === c.table_id && l.from_column === c.column_name) {
+        var downKey = l.to_table_id + "." + l.to_column;
+        if (!seen[downKey]) {
+          seen[downKey] = true;
+          downs.push(l.to_table_id + "." + l.to_column);
+        }
       }
     });
     return kv("字段", c.table_id + "#" + c.column_name) +
+      kv("所属表", c.table_id) +
       kv("类型", c.data_type || "未知") +
       kv("说明", c.description || "无") +
       kv("标准字段", c.is_canonical ? "是" : "否") +
-      kv("来源表达式", exprs.join("；") || "无");
+      kv("上游字段", ups.join("；") || "无") +
+      kv("下游字段", downs.join("；") || "无");
   }
 
   function select(node) {

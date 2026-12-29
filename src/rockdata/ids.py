@@ -18,12 +18,30 @@ class InvalidTableId(ValueError):
     """Raised when a table identifier is not 2, 3 or 4 dot-separated parts."""
 
 
+# Catalog aliases treated as the same logical catalog (part 2 of the 4-part id).
+_CATALOG_ALIASES = {
+    "hive": "spark_catalog",
+    "spark_catalog": "spark_catalog",
+    "ts_bigdata_dlf": "spark_catalog",
+}
+
+
+def canonical_catalog(catalog: str) -> str:
+    """Map known equivalent catalog names to their canonical name."""
+    return _CATALOG_ALIASES.get(catalog.lower(), catalog)
+
+
 @dataclass(frozen=True)
 class TableId:
     datasource: str
     catalog: str
     schema: str
     table: str
+
+    def __post_init__(self) -> None:  # noqa: D105
+        canonical = canonical_catalog(self.catalog)
+        if canonical != self.catalog:
+            object.__setattr__(self, "catalog", canonical)
 
     def __str__(self) -> str:  # noqa: D105
         return f"{self.datasource}.{self.catalog}.{self.schema}.{self.table}"

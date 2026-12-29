@@ -125,6 +125,28 @@ def test_report_focus_mode_js_present(tmp_path):
 
 def test_report_focus_behavior_dom_smoke(tmp_path):
     cfg = _make_project(tmp_path)
+    third = tmp_path / "dw" / "d.schedule.json"
+    third.write_text(
+        json.dumps(
+            {
+                "spec": {
+                    "nodes": [
+                        {
+                            "id": "t3",
+                            "name": "d",
+                            "script": {
+                                "language": "spark-sql",
+                                "content": "INSERT OVERWRITE TABLE dws.d SELECT id FROM dws.c",
+                            },
+                            "inputs": {"nodeOutputs": [{"data": "p.c_out"}]},
+                            "outputs": {"nodeOutputs": [{"data": "p.d_out"}]},
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     build(cfg)
     html = (cfg.output_dir / "report.html").read_text(encoding="utf-8")
     assert '<div id="search-results" class="search-results"></div>' in html
