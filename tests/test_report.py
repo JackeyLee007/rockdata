@@ -1,4 +1,9 @@
 import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
 
 from rockdata.build import build
 from rockdata.report import write_reports
@@ -70,3 +75,67 @@ def test_html_and_markdown_report(tmp_path):
     for section in ["统计", "关键节点", "缺元数据表", "未解析 SQL", "冲突列表"]:
         assert section in md
     assert "ods.b" in md
+
+
+def _inline_script(html: str) -> str:
+    start = html.index("<script>")
+    return html[start + len("<script>"):html.index("</script>", start)]
+
+
+def test_report_focus_controls_and_js_syntax(tmp_path):
+    cfg = _make_project(tmp_path)
+    build(cfg)
+    html = (cfg.output_dir / "report.html").read_text(encoding="utf-8")
+    for needle in [
+        'id="search-results"',
+        'id="btn-overview"',
+        'id="btn-back"',
+        'id="focus-depth"',
+        'id="show-fields"',
+        'id="mode-label"',
+        "设为中心",
+    ]:
+        assert needle in html
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not available for JS syntax check")
+    script = tmp_path / "report-inline.js"
+    script.write_text(_inline_script(html), encoding="utf-8")
+    proc = subprocess.run([node, "--check", str(script)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_report_js_uses_camera_and_table_level_lineage(tmp_path):
+    cfg = _make_project(tmp_path)
+    build(cfg)
+    html = (cfg.output_dir / "report.html").read_text(encoding="utf-8")
+    assert "camera" in html
+    assert "buildLineageGraph" in html
+    assert "wheel" in html
+    assert "showFields" in html
+
+
+def test_report_focus_mode_js_present(tmp_path):
+    cfg = _make_project(tmp_path)
+    build(cfg)
+    html = (cfg.output_dir / "report.html").read_text(encoding="utf-8")
+    for needle in ["focusOn", "goBack", "FOCUS_MAX", "HOP_X", "skipHistory", "focusDepth"]:
+        assert needle in html
+
+
+def test_report_focus_behavior_dom_smoke(tmp_path):
+    cfg = _make_project(tmp_path)
+    build(cfg)
+    html = (cfg.output_dir / "report.html").read_text(encoding="utf-8")
+    assert '<div id="search-results" class="search-results"></div>' in html
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not available for DOM smoke test")
+    script = tmp_path / "report-inline.js"
+    script.write_text(_inline_script(html), encoding="utf-8")
+    harness = Path(__file__).with_name("report_dom_harness.js")
+    proc = subprocess.run(
+        [node, str(harness), str(script)], capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "DOM SMOKE OK" in proc.stdout

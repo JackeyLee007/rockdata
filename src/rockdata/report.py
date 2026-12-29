@@ -432,9 +432,32 @@ header h1 { font-size: 16px; margin: 0 0 8px 0; font-weight: 600; }
 #tabs button { background: #1e293b; color: #cbd5e1; border: 1px solid #334155;
                border-radius: 6px 6px 0 0; padding: 6px 14px; cursor: pointer; font-size: 13px; }
 #tabs button.active { background: #f4f6fa; color: #0f172a; font-weight: 600; }
-#toolbar { padding: 8px 18px; background: #e2e8f0; }
+#toolbar { padding: 8px 18px; background: #e2e8f0; display: flex; align-items: center;
+           gap: 8px; flex-wrap: wrap; }
+#toolbar button, #toolbar select { padding: 5px 10px; border: 1px solid #94a3b8;
+           border-radius: 6px; background: #ffffff; font-size: 12px; cursor: pointer; }
+#toolbar button:disabled { opacity: 0.45; cursor: default; }
+.search-box { position: relative; }
 #search { width: 320px; max-width: 90%; padding: 6px 10px; border: 1px solid #94a3b8;
           border-radius: 6px; font-size: 13px; }
+.search-results { position: absolute; top: 100%; left: 0; z-index: 20; width: 420px;
+                  max-width: 90vw; max-height: 320px; overflow-y: auto; background: #ffffff;
+                  border: 1px solid #94a3b8; border-radius: 6px; margin-top: 2px;
+                  box-shadow: 0 6px 18px rgba(15,23,42,0.18); display: none; }
+.search-results.open { display: block; }
+.search-item { padding: 6px 10px; font-size: 12px; cursor: pointer;
+               border-bottom: 1px solid #f1f5f9; }
+.search-item:hover { background: #eff6ff; }
+.search-item .sid { color: #64748b; margin-left: 6px; }
+.search-item .skind { display: inline-block; font-size: 10px; color: #475569;
+                      background: #e2e8f0; border-radius: 4px; padding: 0 4px;
+                      margin-right: 6px; }
+#mode-label { font-size: 12px; color: #334155; margin-left: auto; }
+.tool-check { font-size: 12px; color: #334155; display: inline-flex; align-items: center;
+              gap: 4px; }
+#detail .focus-btn { margin: 2px 0 8px 0; padding: 5px 10px; border: 1px solid #1d4ed8;
+                     background: #eff6ff; color: #1d4ed8; border-radius: 6px; font-size: 12px;
+                     cursor: pointer; }
 main { display: flex; align-items: stretch; gap: 10px; padding: 10px 18px; }
 section.view { display: none; flex: 1 1 auto; min-width: 0; }
 section.view.active { display: block; }
@@ -471,7 +494,21 @@ table.grid th { background: #e2e8f0; }
     <button data-tab="report">报告</button>
   </nav>
 </header>
-<div id="toolbar"><input id="search" type="text" placeholder="搜索节点名称 / ID，高亮匹配节点..."></div>
+<div id="toolbar">
+  <div class="search-box">
+    <input id="search" type="text" placeholder="搜索节点名称 / ID，选中即聚焦..." autocomplete="off">
+    <div id="search-results" class="search-results"></div>
+  </div>
+  <button id="btn-overview" type="button">全图</button>
+  <button id="btn-back" type="button" disabled>返回</button>
+  <select id="focus-depth" title="上下游跳数">
+    <option value="1">1 跳</option>
+    <option value="2">2 跳</option>
+    <option value="3">3 跳</option>
+  </select>
+  <label class="tool-check"><input type="checkbox" id="show-fields"> 显示字段</label>
+  <span id="mode-label">全图</span>
+</div>
 <main>
   <section id="view-task" class="view active">
     <div class="graph-wrap"><canvas id="canvas-task"></canvas></div>
@@ -495,6 +532,9 @@ window.ROCKDATA = __DATA_JSON__;
   "use strict";
   var DATA = window.ROCKDATA;
   var MAX_NODES = 1200;
+  var FOCUS_MAX = 300;
+  var HOP_X = 180;
+  var Y_GAP = 44;
   var VIEW_HEIGHT = 620;
   var COLORS = {
     task: "#2563eb",
@@ -532,34 +572,44 @@ window.ROCKDATA = __DATA_JSON__;
     return { nodes: nodes, edges: edges };
   }
 
-  function buildLineageGraph() {
+  function buildLineageGraph(showFields) {
     var nodes = [], edges = [], known = {};
     DATA.tables.forEach(function (t) {
       known[t.table_id] = true;
       nodes.push({ id: t.table_id, label: t.name || t.table_id, kind: "table", ref: t,
                    x: 0, y: 0, vx: 0, vy: 0, deg: 0 });
     });
-    DATA.columns.forEach(function (c) {
-      if (!known[c.table_id]) { return; }
-      var id = c.table_id + "#" + c.column_name;
-      known[id] = true;
-      nodes.push({ id: id, label: c.column_name, kind: "field", ref: c,
-                   x: 0, y: 0, vx: 0, vy: 0, deg: 0 });
-      edges.push({ source: c.table_id, target: id, kind: "member", ref: c });
-    });
+    if (showFields) {
+      DATA.columns.forEach(function (c) {
+        if (!known[c.table_id]) { return; }
+        var id = c.table_id + "#" + c.column_name;
+        known[id] = true;
+        nodes.push({ id: id, label: c.column_name, kind: "field", ref: c,
+                     x: 0, y: 0, vx: 0, vy: 0, deg: 0 });
+        edges.push({ source: c.table_id, target: id, kind: "member", ref: c });
+      });
+    }
+    var seenTableEdge = {};
     DATA.table_lineage.forEach(function (l) {
       if (known[l.from_table_id] && known[l.to_table_id]) {
+        if (!showFields) {
+          var key = l.from_table_id + "\u0000" + l.to_table_id;
+          if (seenTableEdge[key]) { return; }
+          seenTableEdge[key] = true;
+        }
         edges.push({ source: l.from_table_id, target: l.to_table_id,
                      kind: "tablelineage", ref: l });
       }
     });
-    DATA.column_lineage.forEach(function (l) {
-      var from = l.from_table_id + "#" + l.from_column;
-      var to = l.to_table_id + "#" + l.to_column;
-      if (known[from] && known[to]) {
-        edges.push({ source: from, target: to, kind: "fieldlineage", ref: l });
-      }
-    });
+    if (showFields) {
+      DATA.column_lineage.forEach(function (l) {
+        var from = l.from_table_id + "#" + l.from_column;
+        var to = l.to_table_id + "#" + l.to_column;
+        if (known[from] && known[to]) {
+          edges.push({ source: from, target: to, kind: "fieldlineage", ref: l });
+        }
+      });
+    }
     return { nodes: nodes, edges: edges };
   }
 
@@ -581,36 +631,121 @@ window.ROCKDATA = __DATA_JSON__;
     };
   }
 
-  // ---------- one force-directed view ----------
-  function makeView(canvasId, noteId, buildGraph) {
+  // ---------- graph caches ----------
+  var graphCache = {};
+  function getTaskGraph() {
+    if (!graphCache.task) { graphCache.task = buildTaskGraph(); }
+    return graphCache.task;
+  }
+  function getLineageGraph(showFields) {
+    if (showFields) {
+      if (!graphCache.lineageFields) { graphCache.lineageFields = buildLineageGraph(true); }
+      return graphCache.lineageFields;
+    }
+    if (!graphCache.lineageTables) { graphCache.lineageTables = buildLineageGraph(false); }
+    return graphCache.lineageTables;
+  }
+
+  function graphIndex(g) {
+    if (!g._byId) {
+      var m = {};
+      g.nodes.forEach(function (n) { m[n.id] = n; });
+      g._byId = m;
+    }
+    return g._byId;
+  }
+
+  function graphAdjacency(g) {
+    if (!g._adj) {
+      var up = {}, down = {};
+      g.edges.forEach(function (e) {
+        if (!down[e.source]) { down[e.source] = []; }
+        down[e.source].push(e.target);
+        if (!up[e.target]) { up[e.target] = []; }
+        up[e.target].push(e.source);
+      });
+      g._adj = { up: up, down: down };
+    }
+    return g._adj;
+  }
+
+  // ---------- one graph view (overview + focus) ----------
+  function makeView(canvasId, noteId, kind) {
     var canvas = document.getElementById(canvasId);
     var ctx = canvas.getContext("2d");
     var note = document.getElementById(noteId);
-    var graph = capGraph(buildGraph());
-    var nodes = graph.nodes;
-    var edges = graph.edges;
-    var byId = {};
-    nodes.forEach(function (n) { byId[n.id] = n; n.deg = 0; });
-    edges.forEach(function (e) {
-      if (byId[e.source]) { byId[e.source].deg += 1; }
-      if (byId[e.target]) { byId[e.target].deg += 1; }
-    });
-    note.textContent = "节点 " + nodes.length + " / 边 " + edges.length +
-      (graph.total ? "（共 " + graph.total + " 个节点，仅显示度数最高的 " +
-        nodes.length + " 个）" : "");
-    var view = { w: 640, h: VIEW_HEIGHT, alpha: 1 };
-    var initialized = false;
-    var dragging = null;
-    var dragMoved = 0;
+    var view = { w: 640, h: VIEW_HEIGHT, alpha: 1, kind: kind,
+                 camera: { x: 0, y: 0, k: 1 }, onChange: null };
+    var mode = "overview";
+    var showFields = false;
+    var focusDepth = 1;
+    var focusState = null;
+    var history = [];
+    var nodes = [], edges = [], byId = {}, graphTotal = 0;
+    var dragging = null, dragStart = null, dragMoved = 0;
+    var panning = null;
     var hover = null;
 
     function nodeRadius(node) {
       return (node.kind === "field" ? 3 : 6) + Math.min(12, node.deg);
     }
 
+    function setGraph(g, cappedTotal) {
+      nodes = g.nodes;
+      edges = g.edges;
+      byId = {};
+      nodes.forEach(function (n) { byId[n.id] = n; n.deg = 0; });
+      edges.forEach(function (e) {
+        if (byId[e.source]) { byId[e.source].deg += 1; }
+        if (byId[e.target]) { byId[e.target].deg += 1; }
+      });
+      graphTotal = cappedTotal || 0;
+    }
+
+    function notify() {
+      if (typeof view.onChange === "function") { view.onChange(); }
+    }
+
+    function snapshot() {
+      return {
+        mode: mode,
+        focusId: focusState ? focusState.centerId : null,
+        depth: focusDepth,
+        showFields: showFields
+      };
+    }
+
+    function showOverview(opts) {
+      opts = opts || {};
+      if (!opts.skipHistory && mode === "focus") {
+        history.push(snapshot());
+      }
+      mode = "overview";
+      focusState = null;
+      var full = kind === "task" ? getTaskGraph() : getLineageGraph(showFields);
+      var capped = capGraph(full);
+      setGraph(capped, capped.total);
+      nodes.forEach(function (n) {
+        if (!n._overviewInit) {
+          n._overviewInit = true;
+          n.x = view.w / 2 + (Math.random() - 0.5) * view.w * 0.7;
+          n.y = view.h / 2 + (Math.random() - 0.5) * view.h * 0.7;
+        }
+        n.vx = 0; n.vy = 0;
+      });
+      view.camera = { x: view.w / 2, y: view.h / 2, k: 1 };
+      view.alpha = 1;
+      note.textContent = "节点 " + nodes.length + " / 边 " + edges.length +
+        (graphTotal ? "（共 " + graphTotal + " 个节点，仅显示度数最高的 " +
+          nodes.length + " 个）" : "") +
+        " · 滚轮缩放，拖空白平移，点击节点看详情";
+      notify();
+    }
+
     function resize() {
       var rect = canvas.parentElement.getBoundingClientRect();
       var dpr = window.devicePixelRatio || 1;
+      var prevW = view.w;
       view.w = Math.max(320, Math.floor(rect.width) || 640);
       view.h = VIEW_HEIGHT;
       canvas.width = Math.floor(view.w * dpr);
@@ -618,12 +753,8 @@ window.ROCKDATA = __DATA_JSON__;
       canvas.style.width = view.w + "px";
       canvas.style.height = view.h + "px";
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      if (!initialized) {
-        initialized = true;
-        nodes.forEach(function (n) {
-          n.x = view.w / 2 + (Math.random() - 0.5) * view.w * 0.7;
-          n.y = view.h / 2 + (Math.random() - 0.5) * view.h * 0.7;
-        });
+      if (mode === "overview" && view.camera) {
+        view.camera.x += (view.w - prevW) / 2;
       }
     }
 
@@ -681,28 +812,58 @@ window.ROCKDATA = __DATA_JSON__;
       ctx.beginPath();
       ctx.arc(x, y, r, 0, Math.PI * 2);
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2 / view.camera.k;
       ctx.stroke();
+    }
+
+    function drawArrow(fromNode, toNode, color, k) {
+      var dx = toNode.x - fromNode.x, dy = toNode.y - fromNode.y;
+      var dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < 1) { return; }
+      var ux = dx / dist, uy = dy / dist;
+      var off = nodeRadius(toNode) + 4;
+      var ex = toNode.x - ux * off, ey = toNode.y - uy * off;
+      var size = 7;
+      ctx.beginPath();
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - ux * size - uy * size * 0.5, ey - uy * size + ux * size * 0.5);
+      ctx.lineTo(ex - ux * size + uy * size * 0.5, ey - uy * size - ux * size * 0.5);
+      ctx.closePath();
+      ctx.fillStyle = color;
+      ctx.fill();
     }
 
     function draw() {
       ctx.clearRect(0, 0, view.w, view.h);
+      var cam = view.camera;
+      var k = cam.k;
       var q = state.query;
+      ctx.save();
+      ctx.translate(view.w / 2, view.h / 2);
+      ctx.scale(k, k);
+      ctx.translate(-cam.x, -cam.y);
       edges.forEach(function (e) {
         var na = byId[e.source], nb = byId[e.target];
         if (!na || !nb) { return; }
+        var color = e.kind === "member" ? COLORS.member :
+          (e.kind === "fieldlineage" ? COLORS.fieldLineage : COLORS.other);
         ctx.beginPath();
         ctx.moveTo(na.x, na.y);
         ctx.lineTo(nb.x, nb.y);
-        ctx.strokeStyle = e.kind === "member" ? COLORS.member :
-          (e.kind === "fieldlineage" ? COLORS.fieldLineage : COLORS.other);
-        ctx.lineWidth = 1;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1 / k;
         ctx.stroke();
+        if (mode === "focus" && e.kind !== "member") {
+          drawArrow(na, nb, color, k);
+        }
       });
-      var showLabels = nodes.length <= 150;
+      var showLabels = nodes.length <= 150 || mode === "focus";
       nodes.forEach(function (node) {
         var r = nodeRadius(node);
         var label = String(node.label);
+        if (mode === "focus" && label.length > 24) {
+          label = label.slice(0, 23) + "…";
+        }
         var id = String(node.id);
         var matches = !q || label.toLowerCase().indexOf(q) >= 0 ||
           id.toLowerCase().indexOf(q) >= 0;
@@ -715,6 +876,10 @@ window.ROCKDATA = __DATA_JSON__;
         if (q && matches) { drawRing(node.x, node.y, r + 3, "#eab308"); }
         if (node === hover) { drawRing(node.x, node.y, r + 3, "#64748b"); }
         if (node === state.selected) { drawRing(node.x, node.y, r + 4, "#1d4ed8"); }
+        if (mode === "focus" && focusState && node.id === focusState.centerId) {
+          drawRing(node.x, node.y, r + 4, "#1d4ed8");
+          drawRing(node.x, node.y, r + 6, "rgba(29,78,216,0.35)");
+        }
         if (showLabels || node.deg >= 3 || node === hover || node === state.selected) {
           ctx.globalAlpha = matches ? 0.85 : 0.1;
           ctx.fillStyle = "#1e293b";
@@ -723,14 +888,23 @@ window.ROCKDATA = __DATA_JSON__;
         }
         ctx.globalAlpha = 1;
       });
+      ctx.restore();
+    }
+
+    function toWorld(px, py) {
+      var cam = view.camera;
+      return { x: (px - view.w / 2) / cam.k + cam.x,
+               y: (py - view.h / 2) / cam.k + cam.y };
     }
 
     function nodeAt(px, py) {
+      var wp = toWorld(px, py);
+      var pad = 5 / view.camera.k;
       var best = null, bestD = Infinity;
       nodes.forEach(function (node) {
-        var dx = px - node.x, dy = py - node.y;
+        var dx = wp.x - node.x, dy = wp.y - node.y;
         var d = dx * dx + dy * dy;
-        var r = nodeRadius(node) + 5;
+        var r = nodeRadius(node) + pad;
         if (d <= r * r && d < bestD) { best = node; bestD = d; }
       });
       return best;
@@ -746,36 +920,235 @@ window.ROCKDATA = __DATA_JSON__;
       var node = nodeAt(p.x, p.y);
       if (node) {
         dragging = node;
+        dragStart = p;
         dragMoved = 0;
-        view.alpha = Math.max(view.alpha, 0.3);
+        if (mode === "overview") { view.alpha = Math.max(view.alpha, 0.3); }
+        evt.preventDefault();
+      } else {
+        panning = { sx: p.x, sy: p.y, camX: view.camera.x, camY: view.camera.y };
+        canvas.style.cursor = "grabbing";
         evt.preventDefault();
       }
     });
     canvas.addEventListener("mousemove", function (evt) {
       var p = eventPos(evt);
       if (dragging) {
-        dragging.x = p.x; dragging.y = p.y;
+        var wp = toWorld(p.x, p.y);
+        dragging.x = wp.x; dragging.y = wp.y;
         dragging.vx = 0; dragging.vy = 0;
-        dragMoved += 1;
-        view.alpha = Math.max(view.alpha, 0.25);
+        var mdx = p.x - dragStart.x, mdy = p.y - dragStart.y;
+        dragMoved = Math.max(dragMoved, Math.sqrt(mdx * mdx + mdy * mdy));
+        if (mode === "overview") { view.alpha = Math.max(view.alpha, 0.25); }
+      } else if (panning) {
+        var k = view.camera.k;
+        view.camera.x = panning.camX - (p.x - panning.sx) / k;
+        view.camera.y = panning.camY - (p.y - panning.sy) / k;
       }
       var node = nodeAt(p.x, p.y);
       if (node !== hover) {
         hover = node;
-        canvas.style.cursor = node ? "pointer" : "default";
+        canvas.style.cursor = node ? "pointer" : (panning ? "grabbing" : "default");
       }
     });
     window.addEventListener("mouseup", function () {
       if (dragging) {
-        if (dragMoved < 4) { select(dragging); }
+        if (dragMoved < 4) {
+          select(dragging);
+          if (mode === "focus" && focusState && dragging.id !== focusState.centerId) {
+            focusOn(dragging.id);
+          }
+        }
         dragging = null;
       }
+      if (panning) {
+        panning = null;
+        canvas.style.cursor = hover ? "pointer" : "default";
+      }
     });
+    canvas.addEventListener("wheel", function (evt) {
+      evt.preventDefault();
+      var p = eventPos(evt);
+      var cam = view.camera;
+      var oldK = cam.k;
+      var factor = Math.exp(-evt.deltaY * 0.0015);
+      var newK = Math.max(0.2, Math.min(4, oldK * factor));
+      if (newK === oldK) { return; }
+      var wx = (p.x - view.w / 2) / oldK + cam.x;
+      var wy = (p.y - view.h / 2) / oldK + cam.y;
+      cam.k = newK;
+      cam.x = wx - (p.x - view.w / 2) / newK;
+      cam.y = wy - (p.y - view.h / 2) / newK;
+    }, { passive: false });
 
     view.resize = resize;
     view.step = step;
     view.draw = draw;
+    view.showOverview = showOverview;
+    view.setShowFields = function (flag) {
+      if (kind !== "lineage") { return; }
+      showFields = !!flag;
+      if (mode === "focus" && focusState) {
+        focusOn(focusState.centerId, { skipHistory: true });
+      } else {
+        showOverview({ skipHistory: true });
+      }
+    };
+    view.setDepth = function (depth) {
+      focusDepth = Math.min(3, Math.max(1, depth || 1));
+      if (mode === "focus" && focusState) {
+        focusOn(focusState.centerId, { skipHistory: true });
+      }
+    };
+
+    function focusOn(nodeId, opts) {
+      opts = opts || {};
+      var full;
+      if (kind === "task") {
+        full = getTaskGraph();
+      } else {
+        full = getLineageGraph(showFields || String(nodeId).indexOf("#") >= 0);
+      }
+      var idx = graphIndex(full);
+      var centerOrig = idx[nodeId];
+      if (!centerOrig) { return; }
+      var adj = graphAdjacency(full);
+      var depth = Math.min(3, Math.max(1, focusDepth || 1));
+      var info = {};
+      info[nodeId] = { hop: 0, side: "center" };
+
+      function sideBfs(adjMap, side) {
+        var frontier = [nodeId];
+        var seen = {};
+        seen[nodeId] = true;
+        for (var d = 1; d <= depth && frontier.length; d++) {
+          var next = [];
+          frontier.forEach(function (id) {
+            (adjMap[id] || []).forEach(function (nid) {
+              if (seen[nid] || !idx[nid]) { return; }
+              seen[nid] = true;
+              if (!info[nid]) { info[nid] = { hop: d, side: side }; }
+              next.push(nid);
+            });
+          });
+          frontier = next;
+        }
+      }
+      sideBfs(adj.up, "up");
+      sideBfs(adj.down, "down");
+
+      var others = Object.keys(info).filter(function (id) { return id !== nodeId; });
+      var truncated = 0;
+      if (others.length > FOCUS_MAX) {
+        others.sort(function (a, b) {
+          var hopDiff = info[a].hop - info[b].hop;
+          if (hopDiff !== 0) { return hopDiff; }
+          var da = (adj.up[a] || []).length + (adj.down[a] || []).length;
+          var db = (adj.up[b] || []).length + (adj.down[b] || []).length;
+          if (db !== da) { return db - da; }
+          return a < b ? -1 : (a > b ? 1 : 0);
+        });
+        truncated = others.length - FOCUS_MAX;
+        others = others.slice(0, FOCUS_MAX);
+      }
+      var included = {};
+      included[nodeId] = true;
+      others.forEach(function (id) { included[id] = true; });
+
+      function cloneNode(n) {
+        return { id: n.id, label: n.label, kind: n.kind, ref: n.ref,
+                 x: 0, y: 0, vx: 0, vy: 0, deg: 0 };
+      }
+      var focusNodes = [cloneNode(centerOrig)];
+      var centerNode = focusNodes[0];
+      var cols = { up: {}, down: {} };
+      var upCount = 0, downCount = 0;
+      others.forEach(function (id) {
+        var n = cloneNode(idx[id]);
+        focusNodes.push(n);
+        var side = info[id].side;
+        var hop = info[id].hop;
+        if (side === "up") { upCount += 1; } else if (side === "down") { downCount += 1; }
+        if (!cols[side]) { cols[side] = {}; }
+        if (!cols[side][hop]) { cols[side][hop] = []; }
+        cols[side][hop].push(n);
+      });
+      var focusEdges = full.edges.filter(function (e) {
+        return included[e.source] && included[e.target];
+      });
+
+      centerNode.x = 0; centerNode.y = 0;
+      ["up", "down"].forEach(function (side) {
+        Object.keys(cols[side]).forEach(function (hopKey) {
+          var hop = parseInt(hopKey, 10);
+          var col = cols[side][hopKey];
+          col.sort(function (a, b) {
+            var la = String(a.label), lb = String(b.label);
+            if (la !== lb) { return la < lb ? -1 : 1; }
+            return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+          });
+          var m = col.length;
+          var x = side === "up" ? -hop * HOP_X : hop * HOP_X;
+          var gap = m > 1 ? Math.max(22, Math.min(Y_GAP, (view.h - 60) / (m - 1))) : 0;
+          var startY = -gap * (m - 1) / 2;
+          col.forEach(function (n, i) {
+            n.x = x;
+            n.y = startY + i * gap;
+          });
+        });
+      });
+
+      if (!opts.skipHistory) { history.push(snapshot()); }
+      mode = "focus";
+      setGraph({ nodes: focusNodes, edges: focusEdges }, 0);
+      focusState = {
+        centerId: nodeId,
+        centerLabel: String(centerOrig.label || nodeId),
+        upCount: upCount,
+        downCount: downCount,
+        truncated: truncated
+      };
+      var minX = 0, maxX = 0, minY = 0, maxY = 0;
+      focusNodes.forEach(function (n) {
+        minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
+        minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
+      });
+      var fitW = Math.max(80, maxX - minX + 80);
+      var fitH = Math.max(80, maxY - minY + 80);
+      var fit = Math.min(1, (view.w - 40) / fitW, (view.h - 40) / fitH);
+      fit = Math.max(0.2, Math.min(4, fit));
+      view.camera = { x: 0, y: 0, k: fit };
+      view.alpha = 0;
+      note.textContent = "聚焦：" + focusState.centerLabel + " · 上游 " + upCount +
+        " / 下游 " + downCount + " · 深度 " + depth + " 跳" +
+        (truncated ? "（另有 " + truncated + " 个节点超过上限 " + FOCUS_MAX + " 未显示）" : "") +
+        " · 点击邻居切换中心，拖空白平移，滚轮缩放";
+      select(centerNode);
+      notify();
+    }
+
+    view.focusOn = focusOn;
+    view.goBack = function () {
+      if (!history.length) { return; }
+      var prev = history.pop();
+      if (prev.showFields !== undefined) { showFields = prev.showFields; }
+      if (prev.mode === "focus" && prev.focusId) {
+        focusDepth = prev.depth || focusDepth;
+        focusOn(prev.focusId, { skipHistory: true });
+      } else {
+        showOverview({ skipHistory: true });
+      }
+    };
+    view.getState = function () {
+      return {
+        mode: mode,
+        depth: focusDepth,
+        showFields: showFields,
+        canBack: history.length > 0,
+        label: mode === "focus" && focusState ? "聚焦：" + focusState.centerLabel : "全图"
+      };
+    };
     resize();
+    showOverview();
     return view;
   }
 
@@ -843,7 +1216,8 @@ window.ROCKDATA = __DATA_JSON__;
     state.selected = node;
     var body = document.getElementById("detail-body");
     var kindName = { task: "任务节点", table: "表节点", field: "字段节点" }[node.kind] || "";
-    var h = "<h3>" + esc(node.label) + "</h3><p class='kind'>" + esc(kindName) + "</p>";
+    var h = "<h3>" + esc(node.label) + "</h3><p class='kind'>" + esc(kindName) + "</p>" +
+      "<button class='focus-btn' type='button'>设为中心</button>";
     if (node.kind === "task") { h += detailTask(node.ref); }
     else if (node.kind === "table") { h += detailTable(node.ref); }
     else { h += detailField(node.ref); }
@@ -852,8 +1226,8 @@ window.ROCKDATA = __DATA_JSON__;
 
   // ---------- tabs, search, main loop ----------
   var views = {
-    task: makeView("canvas-task", "note-task", buildTaskGraph),
-    lineage: makeView("canvas-lineage", "note-lineage", buildLineageGraph)
+    task: makeView("canvas-task", "note-task", "task"),
+    lineage: makeView("canvas-lineage", "note-lineage", "lineage")
   };
   var sections = {
     task: document.getElementById("view-task"),
@@ -870,13 +1244,186 @@ window.ROCKDATA = __DATA_JSON__;
       Object.keys(sections).forEach(function (key) {
         sections[key].classList.toggle("active", key === active);
       });
+      hideSearchResults();
+      search.value = "";
+      state.query = "";
+      state.selected = null;
+      var detailBody = document.getElementById("detail-body");
+      if (detailBody) {
+        detailBody.innerHTML = "<p>点击图中的节点查看详情。</p>";
+      }
       if (views[active]) { views[active].resize(); }
+      syncToolbar();
     });
   });
+
+  // ---------- toolbar wiring ----------
+  var btnOverview = document.getElementById("btn-overview");
+  var btnBack = document.getElementById("btn-back");
+  var depthSelect = document.getElementById("focus-depth");
+  var showFieldsCheck = document.getElementById("show-fields");
+  var modeLabel = document.getElementById("mode-label");
+  var showFieldsLabel = showFieldsCheck.parentElement;
+
+  function syncToolbar() {
+    var v = views[active];
+    var isGraph = !!v;
+    btnOverview.disabled = !isGraph;
+    depthSelect.disabled = !isGraph;
+    showFieldsLabel.style.display = active === "lineage" ? "" : "none";
+    if (v && v.getState) {
+      var st = v.getState();
+      btnBack.disabled = !st.canBack;
+      modeLabel.textContent = st.label;
+      depthSelect.value = String(st.depth);
+      showFieldsCheck.checked = !!st.showFields;
+    } else {
+      btnBack.disabled = true;
+      modeLabel.textContent = "";
+    }
+  }
+  views.task.onChange = syncToolbar;
+  views.lineage.onChange = syncToolbar;
+  btnOverview.addEventListener("click", function () {
+    var v = views[active];
+    if (v && v.showOverview) { v.showOverview(); }
+  });
+  btnBack.addEventListener("click", function () {
+    var v = views[active];
+    if (v && v.goBack) { v.goBack(); }
+  });
+  depthSelect.addEventListener("change", function () {
+    var v = views[active];
+    if (v && v.setDepth) { v.setDepth(parseInt(depthSelect.value, 10) || 1); }
+  });
+  showFieldsCheck.addEventListener("change", function () {
+    if (views.lineage && views.lineage.setShowFields) {
+      views.lineage.setShowFields(showFieldsCheck.checked);
+    }
+  });
+  syncToolbar();
+
+  // ---------- search index / suggestions ----------
+  var searchIndexCache = {};
+  function buildSearchIndex(kind) {
+    if (searchIndexCache[kind]) { return searchIndexCache[kind]; }
+    var idx = [];
+    if (kind === "task") {
+      DATA.tasks.forEach(function (t) {
+        var label = t.name || t.task_id;
+        idx.push({
+          id: t.task_id, kind: "task", label: label,
+          text: (t.task_id + " " + label + " " + (t.project || "") + " " +
+                 (t.path || "")).toLowerCase()
+        });
+      });
+    } else {
+      DATA.tables.forEach(function (t) {
+        var label = t.name || t.table_id;
+        idx.push({
+          id: t.table_id, kind: "table", label: label,
+          text: (t.table_id + " " + label + " " + (t.description || "")).toLowerCase()
+        });
+      });
+      DATA.columns.forEach(function (c) {
+        var id = c.table_id + "#" + c.column_name;
+        idx.push({
+          id: id, kind: "field", label: c.column_name,
+          text: (id + " " + c.column_name + " " + (c.description || "")).toLowerCase()
+        });
+      });
+    }
+    searchIndexCache[kind] = idx;
+    return idx;
+  }
+
+  var searchResultsEl = document.getElementById("search-results");
+  var currentResults = [];
+
+  function hideSearchResults() {
+    searchResultsEl.innerHTML = "";
+    searchResultsEl.classList.remove("open");
+    currentResults = [];
+  }
+
+  function renderSearchResults(kind, query) {
+    if (!query || !views[kind]) { hideSearchResults(); return; }
+    var idx = buildSearchIndex(kind);
+    var matches = [];
+    for (var i = 0; i < idx.length; i++) {
+      var entry = idx[i];
+      var pos = entry.text.indexOf(query);
+      if (pos < 0) { continue; }
+      var idl = String(entry.id).toLowerCase();
+      var lbl = String(entry.label).toLowerCase();
+      var score = (idl === query || lbl === query) ? 0 :
+        ((idl.indexOf(query) === 0 || lbl.indexOf(query) === 0) ? 1 : 2);
+      matches.push({ entry: entry, score: score, pos: pos });
+    }
+    matches.sort(function (a, b) {
+      if (a.score !== b.score) { return a.score - b.score; }
+      if (a.entry.kind === b.entry.kind) {
+        return a.entry.id < b.entry.id ? -1 : (a.entry.id > b.entry.id ? 1 : 0);
+      }
+      return a.entry.kind === "table" || a.entry.kind === "task" ? -1 : 1;
+    });
+    currentResults = matches.slice(0, 30).map(function (m) { return m.entry; });
+    if (!currentResults.length) {
+      searchResultsEl.innerHTML = "<div class='search-item'>无匹配节点</div>";
+      searchResultsEl.classList.add("open");
+      return;
+    }
+    searchResultsEl.innerHTML = currentResults.map(function (entry) {
+      var kindLabel = { task: "任务", table: "表", field: "字段" }[entry.kind] || "";
+      return "<div class='search-item' data-id='" + esc(entry.id) + "'><span class='skind'>" +
+        esc(kindLabel) + "</span>" + esc(entry.label) +
+        "<span class='sid'>" + esc(entry.id) + "</span></div>";
+    }).join("");
+    searchResultsEl.classList.add("open");
+  }
+
+  function focusEntry(entry) {
+    if (!entry) { return; }
+    var v = views[active];
+    if (!v || !v.focusOn) { return; }
+    search.value = "";
+    state.query = "";
+    hideSearchResults();
+    v.focusOn(entry.id);
+  }
 
   var search = document.getElementById("search");
   search.addEventListener("input", function () {
     state.query = search.value.trim().toLowerCase();
+    renderSearchResults(active, state.query);
+  });
+  search.addEventListener("keydown", function (evt) {
+    if (evt.key === "Enter" && currentResults.length) {
+      evt.preventDefault();
+      focusEntry(currentResults[0]);
+    } else if (evt.key === "Escape") {
+      hideSearchResults();
+    }
+  });
+  searchResultsEl.addEventListener("mousedown", function (evt) {
+    var item = evt.target.closest ? evt.target.closest(".search-item") : null;
+    if (!item || !item.getAttribute("data-id")) { return; }
+    evt.preventDefault();
+    var id = item.getAttribute("data-id");
+    var entry = currentResults.filter(function (e) { return e.id === id; })[0];
+    focusEntry(entry || { id: id });
+  });
+  document.addEventListener("mousedown", function (evt) {
+    if (evt.target !== search && !searchResultsEl.contains(evt.target)) {
+      hideSearchResults();
+    }
+  });
+
+  document.getElementById("detail").addEventListener("click", function (evt) {
+    var btn = evt.target.closest ? evt.target.closest(".focus-btn") : null;
+    if (!btn || !state.selected) { return; }
+    var v = views[active];
+    if (v && v.focusOn) { v.focusOn(state.selected.id); }
   });
 
   window.addEventListener("resize", function () {
