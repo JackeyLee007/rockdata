@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 
 import sqlglot
@@ -26,6 +27,111 @@ _DDL_SUFFIXES = {".sql", ".ddl"}
 _METADATA_SUFFIXES = (".sql", ".ddl", ".json", ".csv")
 
 _CSV_COLUMNS = ("table", "column", "type", "comment", "table_comment")
+
+_CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:EXTERNAL\s+|TEMPORARY\s+|TEMP\s+)?TABLE\b",
+    re.IGNORECASE,
+)
+_ERROR_LINE_RE = re.compile(r"Line (\d+)")
+
+
+def _mask_sql(text: str) -> str:
+    """Blank out string literals and comments while preserving line breaks."""
+    chars = list(text)
+    n = len(text)
+    i = 0
+    quote: str | None = None
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if quote is not None:
+            if ch == "\\" and quote == "'" and i + 1 < n:
+                if ch != "\n":
+                    chars[i] = " "
+                if nxt != "\n":
+                    chars[i + 1] = " "
+                i += 2
+                continue
+            if ch == quote:
+                if nxt == quote:
+                    chars[i] = chars[i + 1] = " "
+                    i += 2
+                    continue
+                quote = None
+            if ch != "\n":
+                chars[i] = " "
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            while i < n and text[i] != "\n":
+                chars[i] = " "
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            chars[i] = chars[i + 1] = " "
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    chars[i] = chars[i + 1] = " "
+                    i += 2
+                    break
+                if text[i] != "\n":
+                    chars[i] = " "
+                i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            chars[i] = " "
+            i += 1
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def _split_ddl_statements(text: str) -> list[tuple[int, str]]:
+    """Split DDL text into ``(start_line, statement)`` pairs.
+
+    Statements normally end with ``;`` but some exports omit it, so a new
+    top-level ``CREATE TABLE`` also starts a new statement. Semicolons and
+    keywords inside strings/comments are ignored.
+    """
+    masked = _mask_sql(text)
+    events: list[tuple[int, int]] = []
+    for match in _CREATE_TABLE_RE.finditer(masked):
+        events.append((match.start(), 0))
+    for index, ch in enumerate(masked):
+        if ch == ";":
+            events.append((index, 1))
+    events.sort()
+
+    statements: list[tuple[int, str]] = []
+    start: int | None = None
+    for position, kind in events:
+        if kind == 0:
+            if start is not None:
+                raw = text[start:position].strip()
+                if raw:
+                    statements.append(
+                        (text.count("\n", 0, start) + 1, raw)
+                    )
+            start = position
+        elif start is not None:
+            raw = text[start:position].strip()
+            if raw:
+                statements.append((text.count("\n", 0, start) + 1, raw))
+            start = None
+    if start is not None:
+        raw = text[start:].strip()
+        if raw:
+            statements.append((text.count("\n", 0, start) + 1, raw))
+    return statements
+
+
+def _statement_error_line(start_line: int, exc: Exception) -> int:
+    match = _ERROR_LINE_RE.search(str(exc))
+    if match:
+        return start_line + int(match.group(1)) - 1
+    return start_line
 
 
 def load_metadata_files(
@@ -96,21 +202,29 @@ def _parse_ddl(
     tables: dict[str, TableMeta],
     errors: list[str],
 ) -> None:
-    try:
-        statements = sqlglot.parse(text, read="spark")
-    except sqlglot.errors.ParseError as exc:
-        errors.append(f"{path}: SQL parse error: {exc}")
-        return
     parsed_any = False
-    for statement in statements:
-        if statement is None:
+    had_failure = False
+    for start_line, raw in _split_ddl_statements(text):
+        try:
+            statement = sqlglot.parse_one(raw, read="spark")
+        except sqlglot.errors.SqlglotError as exc:
+            had_failure = True
+            line = _statement_error_line(start_line, exc)
+            first_line = str(exc).splitlines()[0]
+            errors.append(f"{path}:{line}: SQL parse error: {first_line}")
+            continue
+        if isinstance(statement, exp.Command):
+            had_failure = True
+            errors.append(
+                f"{path}:{start_line}: unsupported SQL syntax"
+            )
             continue
         for create in statement.find_all(exp.Create):
             if (create.kind or "").upper() != "TABLE":
                 continue
             parsed_any = True
             _load_ddl_create(path, create, defaults, tables, errors)
-    if not parsed_any:
+    if not parsed_any and not had_failure:
         errors.append(f"{path}: no CREATE TABLE statement found")
 
 

@@ -73,11 +73,47 @@ def main() -> None:
     help="Project configuration file.",
 )
 @click.option("--force", is_flag=True, help="Ignore the parse cache and re-parse everything.")
+@click.option(
+    "--workers",
+    "--concurrency",
+    "workers",
+    type=click.IntRange(min=1),
+    default=10,
+    show_default=True,
+    help="Number of threads used to parse tasks concurrently.",
+)
+@click.option(
+    "--log-level",
+    type=click.Choice(
+        ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], case_sensitive=False
+    ),
+    default=None,
+    help="Override the configured log level.",
+)
+@click.option(
+    "--log-file",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Override the configured log file path.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Print build results as JSON.")
-def build(config_path: Path, force: bool, as_json: bool) -> None:
+def build(
+    config_path: Path,
+    force: bool,
+    workers: int,
+    log_level: str | None,
+    log_file: Path | None,
+    as_json: bool,
+) -> None:
     """Build the graph snapshot (out_dir/rockdata.db)."""
     config = load_config(config_path)
-    result = build_project(config, force=force)
+    result = build_project(
+        config,
+        force=force,
+        workers=workers,
+        log_level=log_level,
+        log_file=log_file,
+    )
     db_path = config.output_dir / "rockdata.db"
     if as_json:
         payload = asdict(result)

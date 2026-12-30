@@ -18,6 +18,16 @@ class ProjectDefaults:
 
 
 @dataclass(frozen=True)
+class LoggingConfig:
+    """Optional logging configuration for CLI/build runs."""
+
+    level: str = "INFO"
+    file: str = "logs/rockdata.log"
+    console: bool = True
+    format: str | None = None
+
+
+@dataclass(frozen=True)
 class Config:
     """Loaded project configuration."""
 
@@ -29,6 +39,7 @@ class Config:
     output_dir: Path = Path("rockdata-out")
     sql_dialect: str = "spark"
     wren_data_source: str = "spark"
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
 
 
 def load_config(path: Path) -> Config:
@@ -42,6 +53,7 @@ def load_config(path: Path) -> Config:
 
     project = raw.get("project") or {}
     sources = raw.get("sources") or {}
+    logging_raw = raw.get("logging") or {}
 
     base = path.resolve().parent
 
@@ -64,4 +76,14 @@ def load_config(path: Path) -> Config:
         output_dir=_resolve(str(raw.get("output_dir", "rockdata-out"))),
         sql_dialect=str(raw.get("sql_dialect", "spark")),
         wren_data_source=str(raw.get("wren_data_source", "spark")),
+        logging=LoggingConfig(
+            level=str(logging_raw.get("level", "INFO")).upper(),
+            file=str(logging_raw.get("file", "logs/rockdata.log")),
+            console=bool(logging_raw.get("console", True)),
+            format=(
+                str(logging_raw["format"])
+                if logging_raw.get("format") is not None
+                else None
+            ),
+        ),
     )
