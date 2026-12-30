@@ -23,3 +23,9 @@ output_dir: rockdata-out              # 产物目录：rockdata.db、mdl/、repo
 
 sql_dialect: spark                    # SQL 解析方言（spark / hive）
 wren_data_source: spark               # 生成的 Wren MDL 使用的 data source
+
+logging:
+  level: INFO                         # DEBUG / INFO / WARNING / ERROR / CRITICAL
+  file: logs/rockdata.log             # 相对 output_dir 的日志文件路径
+  console: true                       # 是否同时输出到 stderr（--json 的 stdout 保持纯净）
+  # format: "%(asctime)s [%(levelname)s] %(name)s.%(funcName)s (%(filename)s:%(lineno)d) - %(message)s"

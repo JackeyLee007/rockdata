@@ -6,8 +6,9 @@ The database keeps three logically separated stores:
 * the **lineage graph** (``tables``, ``columns``, ``table_lineage``,
   ``column_lineage``, ``conflicts``, ``unparsed_sql``) plus the FTS5
   ``search_index``,
-* the **incremental parse cache** (``source_cache``), which survives
-  ``write_snapshot`` so unchanged source files are not re-parsed.
+* the **incremental parse cache** (``source_cache``) and per-thread parse
+  checkpoints (``parse_progress``), which survive ``write_snapshot`` so an
+  interrupted or unchanged build can resume.
 
 ``meta`` stores key/value metadata such as the schema version.
 """
@@ -16,6 +17,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rockdata.models import (
@@ -36,6 +39,8 @@ SCHEMA_VERSION = "1"
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_cache(source_file TEXT PRIMARY KEY, content_hash TEXT NOT NULL, parsed_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS parse_progress(worker TEXT PRIMARY KEY, task_index INTEGER NOT NULL, total_tasks INTEGER NOT NULL,
+  task_id TEXT NOT NULL, task_name TEXT NOT NULL, source_file TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks(task_id TEXT PRIMARY KEY, name TEXT NOT NULL, project TEXT, path TEXT, datasource TEXT,
   language TEXT, sql TEXT, scheduled_inputs TEXT, scheduled_outputs TEXT, source_file TEXT, source_hash TEXT);
 CREATE TABLE IF NOT EXISTS task_slots(task_id TEXT NOT NULL, slot_type TEXT NOT NULL CHECK(slot_type IN ('input','output')),
@@ -309,3 +314,68 @@ def write_source_cache(db_path: Path, entries: dict[str, tuple[str, str]]) -> No
         conn.commit()
     finally:
         conn.close()
+
+
+class CheckpointStore:
+    """Thread-safe per-task parse checkpoint writer.
+
+    Each completed task is committed in one SQLite transaction to both the
+    parse cache (so a restarted build reuses it) and ``parse_progress`` (the
+    latest completed task for that parser thread).
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        _ensure_schema(self._conn)
+
+    def clear_progress(self) -> None:
+        """Reset per-thread progress rows at the start of a parse run."""
+        with self._lock:
+            self._conn.execute("DELETE FROM parse_progress")
+            self._conn.commit()
+
+    def record(
+        self,
+        *,
+        source_file: str,
+        content_hash: str,
+        parsed_json: str,
+        worker: str,
+        task_index: int,
+        total_tasks: int,
+        task_id: str,
+        task_name: str,
+    ) -> None:
+        """Persist one completed task and this worker's latest progress.
+
+        ``task_index``/``total_tasks`` are positions within the worker's
+        assigned chunk (1-based progress and chunk size).
+        """
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO source_cache"
+                "(source_file, content_hash, parsed_json) VALUES (?,?,?)",
+                (source_file, content_hash, parsed_json),
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO parse_progress"
+                "(worker, task_index, total_tasks, task_id, task_name,"
+                " source_file, updated_at) VALUES (?,?,?,?,?,?,?)",
+                (
+                    worker,
+                    task_index,
+                    total_tasks,
+                    task_id,
+                    task_name,
+                    source_file,
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

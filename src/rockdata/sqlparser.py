@@ -138,6 +138,14 @@ def _write_target(
         this = statement.this
         if isinstance(this, exp.Table):
             target = this
+        elif isinstance(this, exp.Schema) and isinstance(this.this, exp.Table):
+            # e.g. INSERT OVERWRITE TABLE t (c1, c2) SELECT ...
+            target = this.this
+            declared = [
+                normalize_identifier(col.name)
+                for col in this.expressions
+                if col.name
+            ]
     elif isinstance(statement, exp.Create) and str(statement.args.get("kind") or "").upper() == "TABLE":
         this = statement.this
         if isinstance(this, exp.Schema):

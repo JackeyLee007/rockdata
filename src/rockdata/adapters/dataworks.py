@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 from rockdata.models import TaskRecord
+from rockdata.adapters.ssh_sql import extract_sql_from_ssh
 
 
 def discover_tasks(
@@ -27,7 +28,11 @@ def discover_tasks(
     Every ``*.schedule.json`` file found recursively is parsed into a
     ``TaskRecord``. Files whose relative path contains any of
     ``skip_path_parts`` as a whole segment (e.g. voided flows) are skipped.
-    The result is sorted by source file path for deterministic output.
+    Export folders can contain nested copies of the same node under a
+    ``null/`` subdirectory (e.g. for-each bodies); when several records share
+    a ``task_id`` the richest one (scheduled wiring first, then SQL, then the
+    shallowest path) is kept. The result is sorted by source file path for
+    deterministic output.
     """
     records: list[TaskRecord] = []
     for source_dir in source_dirs:
@@ -44,7 +49,22 @@ def discover_tasks(
             if record is not None:
                 records.append(record)
     records.sort(key=lambda r: r.source_file)
-    return records
+    by_id: dict[str, TaskRecord] = {}
+    for record in records:
+        existing = by_id.get(record.task_id)
+        if existing is None or _record_rank(record) > _record_rank(existing):
+            by_id[record.task_id] = record
+    return sorted(by_id.values(), key=lambda r: r.source_file)
+
+
+def _record_rank(record: TaskRecord) -> tuple[int, int, int, int]:
+    """Prefer the canonical task record when duplicate node IDs exist."""
+    return (
+        len(record.scheduled_outputs),
+        len(record.scheduled_inputs),
+        int(bool(record.sql)),
+        -len(Path(record.path).parts),
+    )
 
 
 def _parse_schedule(
@@ -94,6 +114,13 @@ def _parse_schedule(
                 sql = sibling.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
                 _warn(f"cannot read sibling SQL {sibling}: {exc}")
+    if not sql:
+        ssh_sibling = path.with_name(path.name.replace(".schedule.json", ".ssh.sh"))
+        if ssh_sibling.is_file():
+            try:
+                sql = extract_sql_from_ssh(ssh_sibling.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError) as exc:
+                _warn(f"cannot read sibling SSH script {ssh_sibling}: {exc}")
 
     datasource_node = node.get("datasource") or {}
     metadata = datasource_node.get("metadata") or {}
@@ -108,19 +135,57 @@ def _parse_schedule(
         raw_id = hashlib.sha1(str(rel).encode("utf-8")).hexdigest()[:12]
 
     parts = list(rel.parts)
+    task_id = str(raw_id)
+    scheduled_inputs = _merge_unique(
+        _node_outputs(node.get("inputs")),
+        _dependency_outputs(
+            spec.get("dependencies") if isinstance(spec, dict) else None,
+            task_id,
+        ),
+    )
     return TaskRecord(
-        task_id=str(raw_id),
+        task_id=task_id,
         name=str(node.get("name") or ""),
         project=parts[0] if parts else "",
         path=str(rel),
         datasource=str(datasource),
         language=str(script.get("language") or ""),
         sql=sql,
-        scheduled_inputs=_node_outputs(node.get("inputs")),
+        scheduled_inputs=scheduled_inputs,
         scheduled_outputs=_node_outputs(node.get("outputs")),
         source_file=str(path),
         source_hash=hashlib.sha256((text + "\n" + sql).encode("utf-8")).hexdigest(),
     )
+
+
+def _merge_unique(first: list[str], second: list[str]) -> list[str]:
+    seen: set[str] = set()
+    merged: list[str] = []
+    for value in [*first, *second]:
+        if value not in seen:
+            seen.add(value)
+            merged.append(value)
+    return merged
+
+
+def _dependency_outputs(raw: object, node_id: str) -> list[str]:
+    """Extract ``spec.dependencies[].depends[].output`` for this node."""
+    if not isinstance(raw, list):
+        return []
+    values: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        entry_node = entry.get("nodeId")
+        if entry_node is not None and str(entry_node) != node_id:
+            continue
+        depends = entry.get("depends")
+        if not isinstance(depends, list):
+            continue
+        for dep in depends:
+            if isinstance(dep, dict) and dep.get("output") is not None:
+                values.append(str(dep["output"]))
+    return values
 
 
 def _node_outputs(raw: object) -> list[str]:

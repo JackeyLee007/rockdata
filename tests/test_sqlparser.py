@@ -46,6 +46,23 @@ def test_cte_and_ctas_star_with_schema():
         table_schemas={"ds1.cat1.ods.orders": ["order_id", "amt"]})
     assert {e.to_column for e in p2.column_lineage} == {"order_id", "amt"}
 
+def test_insert_with_target_column_list_keeps_write_target():
+    sql = """INSERT OVERWRITE TABLE dwd.t (c1, c2, c3)
+SELECT s.a AS x1, s.b + 1 AS x2, s.c AS x3
+FROM ods.s s"""
+    p = parse_task_sql(sql, D)
+    assert p.statements_failed == 0 and p.unparsed_reason is None
+    assert [str(t) for t in p.output_tables] == ["ds1.cat1.dwd.t"]
+    assert [str(t) for t in p.source_tables] == ["ds1.cat1.ods.s"]
+    assert [(str(a), str(b)) for a, b in p.table_lineage] == [
+        ("ds1.cat1.ods.s", "ds1.cat1.dwd.t")
+    ]
+    edges = {(e.to_column, str(e.from_table), e.from_column) for e in p.column_lineage}
+    assert ("c1", "ds1.cat1.ods.s", "a") in edges
+    assert ("c2", "ds1.cat1.ods.s", "b") in edges
+    assert ("c3", "ds1.cat1.ods.s", "c") in edges
+
+
 def test_serialization_roundtrip():
     p = parse_task_sql("INSERT OVERWRITE TABLE dwd.a SELECT id FROM ods.b", D)
     assert parsed_from_json(parsed_to_json(p)) == p

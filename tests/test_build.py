@@ -88,6 +88,42 @@ def test_build_slots_deps_and_incremental(tmp_path):
     assert build(cfg, force=True).tasks_reused == 0
 
 
+def test_duplicate_schedule_ids_do_not_break_snapshot(tmp_path):
+    cfg = _make_project(tmp_path)
+    duplicate = tmp_path / "dw" / "nested" / "null" / "a" / "a.schedule.json"
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_text(
+        json.dumps(
+            {
+                "spec": {
+                    "nodes": [
+                        {
+                            "id": "t1",
+                            "name": "a",
+                            "script": {
+                                "language": "spark-sql",
+                                "content": "INSERT OVERWRITE TABLE dwd.a SELECT id, amt FROM ods.b",
+                            },
+                            "inputs": {},
+                            "outputs": {},
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = build(cfg)
+
+    assert result.tasks == 2
+    conn = sqlite3.connect(cfg.output_dir / "rockdata.db")
+    assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+    assert conn.execute(
+        "SELECT scheduled_outputs FROM tasks WHERE task_id='t1'"
+    ).fetchone()[0] == '["p.a_out"]'
+
+
 def test_intermediate_not_slot_and_unparsed_task_survives(tmp_path):
     cfg = _make_project(tmp_path)
     p = tmp_path / "dw" / "a.schedule.json"

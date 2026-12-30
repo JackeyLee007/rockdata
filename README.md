@@ -40,20 +40,41 @@ sources:
 output_dir: rockdata-out
 sql_dialect: spark                      # spark / hive
 wren_data_source: spark
+logging:                                # 可选；以下为默认值
+  level: INFO
+  file: logs/rockdata.log               # 相对 output_dir
+  console: true                         # 输出到 stderr
+  # format: "%(asctime)s [%(levelname)s] %(name)s.%(funcName)s (%(filename)s:%(lineno)d) - %(message)s"
 ```
 
 相对路径均相对配置文件所在目录解析。
+
+日志默认写 stderr 与 `output_dir/logs/rockdata.log`，包含时间、级别、logger 名、
+方法名与文件名行号；`build` 会逐任务记录任务名、任务 id、任务类型、工作流、
+所在目录与解析/复用模式。可用 `build --log-level DEBUG`、`build --log-file PATH`
+临时覆盖配置。并发解析日志会同时带上 `worker=T<n>` 线程标识。
+多线程并发解析（`--workers > 1`，默认）时 console 只显示进度条，日志仅写入日志文件，
+避免干扰进度原地刷新；`--workers 1` 时日志仍同时输出到 console。
 
 ## 构建
 
 ```bash
 uv run rockdata build            # 增量：任务 SQL + 元数据 schema + 解析配置未变时复用缓存
 uv run rockdata build --force    # 全量重建
+uv run rockdata build --workers 10  # 并发解析线程数（默认 10，别名 --concurrency）
 uv run rockdata build --json     # 机器可读计数、警告与产物路径
 ```
 
+任务 SQL 默认用 10 个线程并发解析：待解析任务按连续分片尽量均分给各线程，
+每个线程只处理自己分到的那部分；在 TTY console 上会原地动态刷新每个线程的进度
+（`T1 [本线程当前序号/本线程分到的任务数] task=任务名`）。每完成一个任务都会立即
+写入解析缓存与 `parse_progress` 检查点：构建中断后再次运行 `rockdata build` 会跳过
+已完成任务，把剩余任务重新均分并从未完成的任务继续解析（`--force` 时忽略检查点全量重解析）。
+
 元数据字段、默认表前缀或 `sql_dialect` 变化会自动使相关解析缓存失效。元数据/调度文件缺失或损坏时，
 构建结果会包含警告，CLI 会逐条显示，HTML / Markdown 报告的“构建警告”章节也会记录。
+DDL 元数据按语句拆分解析（兼容缺分号、字符串/注释内分号）：单条坏语句只跳过该表并以
+`文件:行号: SQL parse error` 警告，不会丢弃同文件其他合法 CREATE TABLE。
 `MERGE` / `UPDATE` / `DELETE` 会生成正确的目标表与表级血缘；当前 `MERGE` / `UPDATE` 的字段级转换
 会明确标为未解析，而不会产生反向或不完整的字段血缘。
 
@@ -64,7 +85,7 @@ uv run rockdata build --json     # 机器可读计数、警告与产物路径
 
 | 命令 | 用途 |
 | --- | --- |
-| `rockdata build [--force]` | 构建快照 |
+| `rockdata build [--force] [--workers N] [--log-level LEVEL] [--log-file PATH]` | 构建快照 |
 | `rockdata search QUERY [--limit N]` | 全文/名称搜索表、字段、任务、模型 |
 | `rockdata table show TABLE` | 表详情：描述、列、产出/消费任务 |
 | `rockdata field show TABLE.COLUMN` | 字段详情：描述、来源、canonical、冲突 |
@@ -95,6 +116,7 @@ rockdata-out/
 │   └── effective/           # 合并后的有效 MDL（生成层 + 覆盖层）
 ├── report.html              # 自包含 HTML 力导向图报告（任务依赖图 + 表/字段血缘图）
 ├── report.md                # Markdown 报告
+├── logs/rockdata.log        # 运行日志（时间/级别/类或模块/方法/文件名行号）
 └── exports/                 # Neo4j Cypher / JSON 图导出
 ```
 

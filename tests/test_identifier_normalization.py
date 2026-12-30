@@ -83,3 +83,35 @@ def test_quoted_identifiers_are_consistent_across_all_artifacts(tmp_path):
     export_cypher(out)
     cypher = (out / "exports" / "neo4j_lineage.cypher").read_text(encoding="utf-8")
     assert 'dwd.a."id"' not in cypher and "dwd.a.`id`" not in cypher
+
+
+def test_catalog_aliases_merge_across_lineage(tmp_path):
+    cfg = _make_project(tmp_path)
+    task_a = tmp_path / "dw" / "a.schedule.json"
+    task_a.write_text(
+        task_a.read_text(encoding="utf-8").replace(
+            "INSERT OVERWRITE TABLE dwd.a", "INSERT OVERWRITE TABLE hive.dwd.a"
+        ),
+        encoding="utf-8",
+    )
+    task_c = tmp_path / "dw" / "c.schedule.json"
+    task_c.write_text(
+        task_c.read_text(encoding="utf-8").replace(
+            "FROM dwd.a", "FROM ts_bigdata_dlf.dwd.a"
+        ),
+        encoding="utf-8",
+    )
+    build(cfg)
+    conn = sqlite3.connect(cfg.output_dir / "rockdata.db")
+    ids = [r[0] for r in conn.execute("SELECT table_id FROM tables ORDER BY table_id")]
+    assert not any(".hive." in tid or ".ts_bigdata_dlf." in tid for tid in ids)
+    assert "spark_catalog.spark_catalog.dwd.a" in ids
+    edges = set(conn.execute("SELECT from_table_id, to_table_id FROM table_lineage"))
+    assert (
+        "spark_catalog.spark_catalog.dwd.a",
+        "spark_catalog.spark_catalog.dws.c",
+    ) in edges
+    assert not any(
+        ".hive." in a + "." + b or ".ts_bigdata_dlf." in a + "." + b
+        for a, b in edges
+    )

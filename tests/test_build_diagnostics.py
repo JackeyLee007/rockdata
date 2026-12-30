@@ -55,7 +55,8 @@ def test_build_json_outputs_counters_warnings_and_paths(tmp_path):
         ["build", "--config", str(tmp_path / "rockdata.config.yaml"), "--json"],
     )
     assert cli.exit_code == 0, cli.output
-    payload = json.loads(cli.output)
+    payload = json.loads(cli.stdout)
+    assert "[INFO]" not in cli.stderr
     assert payload["project"] == "demo"
     assert payload["tasks"] == 2
     assert payload["tasks_parsed"] == 2
@@ -67,4 +68,4 @@ def test_build_json_outputs_counters_warnings_and_paths(tmp_path):
     assert payload["outputs"]["report_md"].endswith("report.md")
     assert payload["outputs"]["mdl_generated"].endswith("mdl/generated")
     assert payload["outputs"]["mdl_effective"].endswith("mdl/effective")
-    assert "project:" not in cli.output
+    assert "project:" not in cli.stdout

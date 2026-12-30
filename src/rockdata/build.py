@@ -26,6 +26,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,6 +44,8 @@ from rockdata.ids import (
     normalize_identifier,
     table_id_from_str,
 )
+from rockdata.logging import configure_logging, task_location
+from rockdata.progress import ProgressDisplay, set_active_progress
 from rockdata.mdl import load_overlay, relationships_from_parsed, write_effective_mdl
 from rockdata.models import (
     ColumnLineageRow,
@@ -59,12 +65,13 @@ from rockdata.semantic import DESCRIBED_SOURCES, apply_semantic_overlay
 from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
 from rockdata.store import (
     SCHEMA_VERSION,
+    CheckpointStore,
     read_source_cache,
     write_snapshot,
     write_source_cache,
 )
 
-_PARSE_CACHE_VERSION = "2"
+_PARSE_CACHE_VERSION = "3"
 
 
 def _parse_fingerprint(
@@ -108,16 +115,49 @@ class BuildResult:
     warnings: list[str] = field(default_factory=list)
 
 
-def build(config: Config, *, force: bool = False) -> BuildResult:
+def build(
+    config: Config,
+    *,
+    force: bool = False,
+    workers: int = 10,
+    log_level: str | None = None,
+    log_file: Path | str | None = None,
+) -> BuildResult:
     """Run the full pipeline and write the graph snapshot.
 
     With ``force=False``, tasks whose source hash and parser/metadata/config
     fingerprint match the parse cache are reused instead of re-parsed.
+    Pending tasks are parsed by ``workers`` threads; each completed task is
+    checkpointed immediately so an interrupted build resumes where it left
+    off.
     """
+    if workers < 1:
+        raise ValueError("workers must be at least 1")
+    # Concurrent parsing renders a live progress block on the console; keep
+    # log records in the log file only so they cannot disturb that display.
+    configure_logging(
+        config,
+        level=log_level,
+        log_file=log_file,
+        console=False if workers > 1 else None,
+    )
+    logger = logging.getLogger("rockdata.build")
+    logger.info(
+        "starting build project=%s output=%s", config.name, config.output_dir
+    )
+    logger.debug(
+        "build options force=%s dialect=%s", force, config.sql_dialect
+    )
     db_path = config.output_dir / "rockdata.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     metadata = load_metadata_files(config.metadata_files, config.defaults)
+    logger.info(
+        "metadata loaded tables=%d files=%d errors=%d",
+        len(metadata.tables),
+        len(config.metadata_files),
+        len(metadata.errors),
+    )
     schedule_errors: list[str] = []
     tasks = discover_tasks(
         config.dataworks_dirs,
@@ -125,7 +165,10 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         default_datasource=config.defaults.datasource,
         errors=schedule_errors,
     )
+    logger.info("tasks discovered count=%d", len(tasks))
     warnings = [*metadata.errors, *schedule_errors]
+    for warning in warnings:
+        logger.warning("build warning: %s", warning)
     table_schemas = {
         key: [column.name for column in meta.columns]
         for key, meta in metadata.tables.items()
@@ -136,28 +179,141 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
     parsed_by_task: dict[str, ParsedTask] = {}
     fresh_cache: dict[str, tuple[str, str]] = {}
     fingerprint = _parse_fingerprint(config, table_schemas)
+    logger.debug(
+        "parse cache fingerprint=%s cached_files=%d",
+        fingerprint,
+        len(cache),
+    )
     tasks_parsed = 0
     tasks_reused = 0
-    for task in tasks:
+    pending: list[tuple[int, TaskRecord, str]] = []
+    for index, task in enumerate(tasks, start=1):
         cache_hash = _cache_hash(task.source_hash, fingerprint)
         cached = cache.get(task.source_file)
         if cached is not None and cached[0] == cache_hash:
             parsed_by_task[task.task_id] = parsed_from_json(cached[1])
             fresh_cache[task.source_file] = cached
             tasks_reused += 1
+            workflow, directory = task_location(task)
+            logger.info(
+                "processing task task=%s id=%s type=%s workflow=%s dir=%s"
+                " mode=reused",
+                task.name,
+                task.task_id,
+                task.language or "unknown",
+                workflow or "-",
+                directory,
+            )
         else:
-            parsed = parse_task_sql(
-                task.sql,
-                config.defaults,
-                table_schemas=table_schemas,
-                dialect=config.sql_dialect,
+            pending.append((index, task, cache_hash))
+
+    checkpoint = CheckpointStore(db_path)
+    try:
+        checkpoint.clear_progress()
+        if pending:
+            worker_count = min(workers, len(pending))
+            progress = ProgressDisplay(
+                total=len(tasks),
+                enabled=config.logging.console and sys.stderr.isatty(),
             )
-            parsed_by_task[task.task_id] = parsed
-            fresh_cache[task.source_file] = (
-                cache_hash,
-                parsed_to_json(parsed),
+            activated = False
+            previous_progress = None
+            if progress.enabled:
+                previous_progress = set_active_progress(progress)
+                activated = True
+
+            stop_event = threading.Event()
+
+            def _parse_chunk(
+                worker_id: int,
+                chunk: list[tuple[int, TaskRecord, str]],
+            ) -> list[tuple[TaskRecord, str, ParsedTask, str]]:
+                worker = f"T{worker_id}"
+                chunk_total = len(chunk)
+                results: list[tuple[TaskRecord, str, ParsedTask, str]] = []
+                for local_index, (_global_index, task, cache_hash) in enumerate(
+                    chunk, start=1
+                ):
+                    if stop_event.is_set():
+                        break
+                    progress.update(
+                        worker_id, local_index, chunk_total, task.name
+                    )
+                    workflow, directory = task_location(task)
+                    logger.info(
+                        "processing task task=%s id=%s type=%s workflow=%s"
+                        " dir=%s mode=parsed worker=%s",
+                        task.name,
+                        task.task_id,
+                        task.language or "unknown",
+                        workflow or "-",
+                        directory,
+                        worker,
+                    )
+                    parsed = parse_task_sql(
+                        task.sql,
+                        config.defaults,
+                        table_schemas=table_schemas,
+                        dialect=config.sql_dialect,
+                    )
+                    parsed_json = parsed_to_json(parsed)
+                    checkpoint.record(
+                        source_file=task.source_file,
+                        content_hash=cache_hash,
+                        parsed_json=parsed_json,
+                        worker=worker,
+                        task_index=local_index,
+                        total_tasks=chunk_total,
+                        task_id=task.task_id,
+                        task_name=task.name,
+                    )
+                    results.append((task, cache_hash, parsed, parsed_json))
+                return results
+
+            # Split pending tasks into contiguous chunks of (near-)equal size,
+            # one chunk per worker, so every thread only handles its own share.
+            base_size, extra = divmod(len(pending), worker_count)
+            chunks: list[tuple[int, list[tuple[int, TaskRecord, str]]]] = []
+            start = 0
+            for chunk_number in range(worker_count):
+                size = base_size + (1 if chunk_number < extra else 0)
+                chunks.append(
+                    (chunk_number + 1, pending[start : start + size])
+                )
+                start += size
+
+            executor = ThreadPoolExecutor(
+                max_workers=worker_count, thread_name_prefix="rockdata-parse"
             )
-            tasks_parsed += 1
+            futures: dict = {}
+            try:
+                for worker_id, chunk in chunks:
+                    futures[executor.submit(_parse_chunk, worker_id, chunk)] = (
+                        worker_id
+                    )
+                for future in as_completed(futures):
+                    for task, cache_hash, parsed, parsed_json in future.result():
+                        parsed_by_task[task.task_id] = parsed
+                        fresh_cache[task.source_file] = (cache_hash, parsed_json)
+                        tasks_parsed += 1
+            except BaseException:
+                stop_event.set()
+                for future in futures:
+                    future.cancel()
+                raise
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
+                progress.close()
+                if activated:
+                    set_active_progress(previous_progress)
+    finally:
+        checkpoint.close()
+    logger.info(
+        "tasks parsed total=%d parsed=%d reused=%d",
+        len(tasks),
+        tasks_parsed,
+        tasks_reused,
+    )
 
     # --- assemble graphs -----------------------------------------------------
     slots = _assemble_slots(tasks, parsed_by_task)
@@ -173,6 +329,17 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         for task in tasks
         if parsed_by_task[task.task_id].unparsed_reason
     ]
+    logger.info(
+        "graphs assembled slots=%d task_deps=%d tables=%d columns=%d"
+        " table_edges=%d column_edges=%d unparsed=%d",
+        len(slots),
+        len(task_deps),
+        len(tables),
+        len(columns),
+        len(table_lineage),
+        len(column_lineage),
+        len(unparsed),
+    )
 
     # --- semantic overlay, MDL layers and conflicts --------------------------
     overlay = load_overlay(config.output_dir / "mdl" / "overlay", config.defaults)
@@ -195,6 +362,11 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         columns=columns,
         relationships=parsed_relationships,
         overlay=overlay,
+    )
+    logger.info(
+        "mdl written models=%d relationships=%d",
+        len(models_by_table),
+        len(parsed_relationships),
     )
 
     # Closed models: models whose table description carries human/LLM
@@ -228,6 +400,7 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
     for column in columns:
         if f"{column.table_id}.{column.column_name}".lower() in canonical_fields:
             column.is_canonical = True
+    logger.info("conflicts detected count=%d", len(conflicts))
 
     write_snapshot(
         db_path,
@@ -249,12 +422,25 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         meta={
             "schema_version": SCHEMA_VERSION,
             "build_warnings": json.dumps(warnings, ensure_ascii=False),
+            "default_datasource": config.defaults.datasource,
+            "default_catalog": config.defaults.catalog,
+            "default_schema": config.defaults.schema,
         },
     )
     write_source_cache(db_path, fresh_cache)
+    logger.info("snapshot written path=%s", db_path)
     # Offline reports (self-contained HTML force-directed views + markdown)
     # are written last, after the snapshot is complete.
     write_reports(config.output_dir)
+    logger.info("reports written output=%s", config.output_dir)
+    logger.info(
+        "build complete tasks=%d tables=%d columns=%d conflicts=%d warnings=%d",
+        len(tasks),
+        len(tables),
+        len(columns),
+        len(conflicts),
+        len(warnings),
+    )
 
     return BuildResult(
         tasks=len(tasks),
