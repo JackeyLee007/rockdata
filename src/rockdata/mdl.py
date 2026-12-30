@@ -147,10 +147,11 @@ def _load_semantic(
         where = f"tables[{table_ref!r}]"
         entry_map = _mapping(entry, path, where)
         table_id = _table_key(table_ref, defaults, path, where)
-        overlay.table_descriptions[table_id] = (
-            _str(entry_map.get("description"), path, f"{where}.description"),
-            _source(entry_map.get("source"), path, f"{where}.source"),
-        )
+        if "description" in entry_map or "source" in entry_map:
+            overlay.table_descriptions[table_id] = (
+                _str(entry_map.get("description"), path, f"{where}.description"),
+                _source(entry_map.get("source"), path, f"{where}.source"),
+            )
         columns = _mapping(entry_map.get("columns"), path, f"{where}.columns")
         for column_ref, column_entry in columns.items():
             column_where = f"{where}.columns[{column_ref!r}]"

@@ -91,6 +91,30 @@ def test_schedule_dependencies_are_added_to_scheduled_inputs(tmp_path):
     assert tasks[0].scheduled_outputs == ["p.out"]
 
 
+def test_ssh_static_variables_respect_if_branches(tmp_path):
+    from rockdata.adapters.ssh_sql import extract_sql_from_ssh
+
+    template = """#!/bin/bash
+Environment={env}
+if [[ "$Environment" == "prod" ]]; then
+  TARGET_DB=spark_catalog.dws_pub
+elif [[ "$Environment" == "test" ]]; then
+  TARGET_DB=spark_catalog.test_pub
+else
+  TARGET_DB=spark_catalog.fallback
+fi
+ARRAY_SQL[0]="insert overwrite ${{TARGET_DB}}.ORDERS (id) select id from ods.src;"
+"""
+    prod_sql = extract_sql_from_ssh(template.format(env="prod"))
+    assert "spark_catalog.dws_pub.ORDERS" in prod_sql
+    assert "test_pub" not in prod_sql and "fallback" not in prod_sql
+    test_sql = extract_sql_from_ssh(template.format(env="test"))
+    assert "spark_catalog.test_pub.ORDERS" in test_sql
+    assert "dws_pub" not in test_sql and "fallback" not in test_sql
+    fallback_sql = extract_sql_from_ssh(template.format(env="other"))
+    assert "spark_catalog.fallback.ORDERS" in fallback_sql
+
+
 def test_ssh_sibling_script_sql_is_extracted_and_variables_substituted(tmp_path):
     node = {
         "id": "401",

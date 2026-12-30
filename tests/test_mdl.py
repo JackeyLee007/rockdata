@@ -61,6 +61,21 @@ synonyms:
     with pytest.raises(OverlayError):
         load_overlay(ov, D)
 
+def test_overlay_table_columns_without_table_description(tmp_path):
+    ov = tmp_path / "overlay"
+    ov.mkdir()
+    (ov / "semantic.yaml").write_text(
+        "tables:\n"
+        "  dwd.orders:\n"
+        "    columns:\n"
+        "      id: {description: 主键, source: human}\n",
+        encoding="utf-8",
+    )
+    o = load_overlay(ov, D)
+    assert o.table_descriptions == {}
+    assert o.column_descriptions["ds1.cat1.dwd.orders.id"] == ("主键", "human")
+
+
 def test_relationships_from_parsed_and_effective_human_override(tmp_path):
     task = TaskRecord("t1", "n", "p", "x", "ds", "spark-sql", "", [], [], "f", "h")
     pt = ParsedTask([T1], [T2], [(T1, T2)], [ColumnLineageEdge(T1, "customer_id", T2, "id", "x")],

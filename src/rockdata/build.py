@@ -249,6 +249,9 @@ def build(config: Config, *, force: bool = False) -> BuildResult:
         meta={
             "schema_version": SCHEMA_VERSION,
             "build_warnings": json.dumps(warnings, ensure_ascii=False),
+            "default_datasource": config.defaults.datasource,
+            "default_catalog": config.defaults.catalog,
+            "default_schema": config.defaults.schema,
         },
     )
     write_source_cache(db_path, fresh_cache)

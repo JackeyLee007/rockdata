@@ -18,10 +18,16 @@ filtering) is implemented in vanilla JavaScript with no dependencies.
 
 from __future__ import annotations
 
+import hashlib
 import html as _html
 import json
 import sqlite3
 from pathlib import Path
+
+from rockdata.config import ProjectDefaults
+from rockdata.ids import InvalidTableId, model_name, table_id_from_str
+from rockdata.mdl import MdlOverlay, OverlayError, load_overlay
+from rockdata.report_semantic_js import SEMANTIC_JS
 
 _HUB_LIMIT = 10
 _MAX_SQL_EMBED = 4000
@@ -35,6 +41,90 @@ _MAX_SQL_EMBED = 4000
 def _rows(conn: sqlite3.Connection, sql: str) -> list[dict]:
     conn.row_factory = sqlite3.Row
     return [dict(row) for row in conn.execute(sql)]
+
+
+def _empty_overlay_payload() -> dict:
+    return {
+        "semantic": {"tables": {}, "transforms": [], "synonyms": []},
+        "canonical": {"canonical_fields": []},
+        "relationships": {"relationships": []},
+    }
+
+
+def _overlay_payload(overlay: MdlOverlay) -> dict:
+    """Convert a loaded overlay into the JSON baseline embedded in the report."""
+    payload = _empty_overlay_payload()
+    semantic = payload["semantic"]
+    for table_id in sorted(overlay.table_descriptions):
+        description, source = overlay.table_descriptions[table_id]
+        entry = semantic["tables"].setdefault(table_id, {})
+        entry["description"] = description
+        entry["source"] = source
+    for field, (description, source) in sorted(overlay.column_descriptions.items()):
+        table_id, _, column = field.rpartition(".")
+        if not table_id or not column:
+            continue
+        entry = semantic["tables"].setdefault(table_id, {})
+        entry.setdefault("columns", {})[column] = {
+            "description": description,
+            "source": source,
+        }
+    semantic["transforms"] = [
+        {
+            "from": transform.from_field,
+            "to": transform.to_field,
+            "description": transform.description,
+            "source": transform.source,
+        }
+        for transform in overlay.transforms
+    ]
+    semantic["synonyms"] = [
+        {"fields": list(group.fields), "reason": group.reason}
+        for group in overlay.synonyms
+    ]
+    payload["canonical"]["canonical_fields"] = [
+        {
+            "field": decl.field,
+            "aliases": list(decl.aliases),
+            "reason": decl.reason,
+        }
+        for decl in overlay.canonical
+    ]
+    payload["relationships"]["relationships"] = [
+        {
+            "name": rel.name,
+            "models": list(rel.models),
+            "join_type": rel.join_type,
+            "condition": rel.condition,
+        }
+        for rel in overlay.human_relationships
+    ]
+    return payload
+
+
+def _load_overlay_baseline(db_path: Path, meta: dict[str, str]) -> dict:
+    defaults = ProjectDefaults(
+        datasource=meta.get("default_datasource", "spark_catalog"),
+        catalog=meta.get("default_catalog", "spark_catalog"),
+        schema=meta.get("default_schema", "default"),
+    )
+    overlay_dir = Path(db_path).parent / "mdl" / "overlay"
+    try:
+        overlay = load_overlay(overlay_dir, defaults)
+    except OverlayError:
+        overlay = MdlOverlay()
+    payload = _overlay_payload(overlay)
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+    return {
+        "overlay": payload,
+        "overlay_hash": digest,
+        "defaults": {
+            "datasource": defaults.datasource,
+            "catalog": defaults.catalog,
+            "schema": defaults.schema,
+        },
+    }
 
 
 def _gather(db_path: Path) -> dict:
@@ -78,7 +168,8 @@ def _gather(db_path: Path) -> dict:
         column_lineage = _rows(
             conn,
             "SELECT from_table_id, from_column, to_table_id, to_column, task_id,"
-            " expression, source, verification FROM column_lineage"
+            " expression, expr_description, expr_description_source, source,"
+            " verification FROM column_lineage"
             " ORDER BY from_table_id, from_column, to_table_id, to_column, task_id",
         )
         conflicts = _rows(
@@ -90,11 +181,10 @@ def _gather(db_path: Path) -> dict:
             conn,
             "SELECT task_id, source_file, reason FROM unparsed_sql ORDER BY task_id",
         )
-        warning_rows = _rows(
-            conn, "SELECT value FROM meta WHERE key='build_warnings'"
-        )
+        meta_rows = _rows(conn, "SELECT key, value FROM meta")
+        meta = {row["key"]: row["value"] for row in meta_rows}
         try:
-            warnings = json.loads(warning_rows[0]["value"]) if warning_rows else []
+            warnings = json.loads(meta.get("build_warnings", "[]"))
         except (json.JSONDecodeError, TypeError):
             warnings = ["snapshot contains invalid build warning metadata"]
         if not isinstance(warnings, list):
@@ -163,6 +253,13 @@ def _gather(db_path: Path) -> dict:
         ]
     ]
 
+    for table in tables:
+        try:
+            table["model_name"] = model_name(table_id_from_str(table["table_id"]))
+        except InvalidTableId:
+            table["model_name"] = ""
+    overlay_baseline = _load_overlay_baseline(db_path, meta)
+
     return {
         "tasks": tasks,
         "task_deps": task_deps,
@@ -180,6 +277,7 @@ def _gather(db_path: Path) -> dict:
         "hub_tasks": hub_tasks,
         "isolated_tables": isolated_tables,
         "missing_metadata": missing_metadata,
+        **overlay_baseline,
     }
 
 
@@ -455,10 +553,60 @@ header h1 { font-size: 16px; margin: 0 0 8px 0; font-weight: 600; }
 #mode-label { font-size: 12px; color: #334155; margin-left: auto; }
 .tool-check { font-size: 12px; color: #334155; display: inline-flex; align-items: center;
               gap: 4px; }
+#semantic-status { font-size: 12px; color: #b45309; }
+#semantic-banner { display: none; padding: 6px 18px; background: #fef3c7; color: #78350f;
+                   font-size: 12px; border-bottom: 1px solid #fcd34d; }
+#semantic-banner.show { display: block; }
+.sem-section { margin-top: 12px; border-top: 1px solid #e2e8f0; padding-top: 8px; }
+.sem-section h4 { margin: 4px 0 6px 0; font-size: 13px; color: #334155; }
+.sem-row { font-size: 12px; margin: 5px 0; line-height: 1.5; word-break: break-all; }
+.sem-label { color: #64748b; }
+.sem-empty { color: #64748b; font-size: 12px; }
+.sem-expr { color: #475569; font-size: 11px; }
+.src-tag { display: inline-block; font-size: 10px; color: #475569; background: #e2e8f0;
+           border-radius: 3px; padding: 0 4px; vertical-align: middle; }
+.sem-btn { font-size: 11px; padding: 2px 6px; border: 1px solid #94a3b8; border-radius: 4px;
+           background: #ffffff; color: #0f172a; cursor: pointer; }
+.sem-btn-primary { border-color: #1d4ed8; color: #1d4ed8; background: #eff6ff; }
+.sem-edit-form { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px;
+                 padding: 8px; margin: 6px 0; }
+.sem-edit-form label { display: block; font-size: 11px; color: #475569; margin: 4px 0; }
+.sem-edit-form input, .sem-edit-form textarea, .sem-edit-form select {
+  width: 100%; box-sizing: border-box; font-size: 12px; padding: 4px 6px;
+  border: 1px solid #94a3b8; border-radius: 4px; font-family: inherit; }
+.sem-form-title { font-size: 12px; font-weight: 600; margin-bottom: 4px; color: #0f172a; }
+.sem-form-actions { margin-top: 6px; display: flex; gap: 6px; }
+.sem-join-builder { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #cbd5e1; }
+.sem-combo { position: relative; }
+.sem-combo-list { display: none; position: absolute; left: 0; right: 0; top: 100%; z-index: 40;
+                  max-height: 220px; overflow-y: auto; background: #ffffff;
+                  border: 1px solid #94a3b8; border-radius: 4px;
+                  box-shadow: 0 4px 12px rgba(15,23,42,0.15); }
+.sem-combo-list.open { display: block; }
+.sem-combo-item { padding: 4px 6px; font-size: 12px; cursor: pointer; }
+.sem-combo-item:hover { background: #eff6ff; }
+.sem-combo-empty { padding: 4px 6px; font-size: 11px; color: #64748b; }
+#semantic-dialog { display: none; position: fixed; inset: 0; z-index: 60;
+                   background: rgba(15,23,42,0.35); align-items: center;
+                   justify-content: center; }
+#semantic-dialog.open { display: flex; }
+#semantic-dialog .panel { background: #ffffff; border-radius: 8px; padding: 14px 16px;
+                          width: min(560px, 90vw); max-height: 80vh; overflow: auto; }
+#semantic-dialog h3 { margin: 0 0 8px 0; font-size: 15px; }
+.sem-dialog-hint { font-size: 12px; color: #475569; }
+.sem-dialog-row { display: flex; align-items: center; gap: 8px; margin: 6px 0;
+                  font-size: 12px; }
+.sem-dialog-row b { min-width: 140px; }
 #detail .focus-btn { margin: 2px 0 8px 0; padding: 5px 10px; border: 1px solid #1d4ed8;
                      background: #eff6ff; color: #1d4ed8; border-radius: 6px; font-size: 12px;
                      cursor: pointer; }
-main { display: flex; align-items: stretch; gap: 10px; padding: 10px 18px; }
+main { display: flex; align-items: stretch; gap: 0; padding: 10px 18px; }
+#panel-resizer { flex: 0 0 10px; cursor: col-resize; position: relative; touch-action: none; }
+#panel-resizer::before { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px;
+                         background: #cbd5e1; border-radius: 1px; }
+#panel-resizer:hover::before, #panel-resizer.dragging::before {
+  background: #2563eb; width: 4px; left: 3px;
+}
 section.view { display: none; flex: 1 1 auto; min-width: 0; }
 section.view.active { display: block; }
 .graph-wrap { position: relative; background: #ffffff; border: 1px solid #cbd5e1;
@@ -508,8 +656,13 @@ table.grid th { background: #e2e8f0; }
   </select>
   <label class="tool-check"><input type="checkbox" id="show-fields"> 显示字段</label>
   <span id="mode-label">全图</span>
+  <span id="semantic-status"></span>
+  <button id="btn-export-semantic" type="button" disabled>导出语义</button>
+  <button id="btn-write-semantic" type="button" disabled>写入 overlay</button>
 </div>
-<main>
+<div id="semantic-banner"></div>
+<div id="semantic-dialog"></div>
+<main id="main">
   <section id="view-task" class="view active">
     <div class="graph-wrap"><canvas id="canvas-task"></canvas></div>
     <div id="note-task" class="note"></div>
@@ -521,6 +674,8 @@ table.grid th { background: #e2e8f0; }
   <section id="view-report" class="view"><div class="report">
 __REPORT_HTML__
   </div></section>
+  <div id="panel-resizer" role="separator" aria-orientation="vertical"
+       title="拖动调整详情面板宽度"></div>
   <aside id="detail">
     <h3>节点详情</h3>
     <div id="detail-body"><p>点击图中的节点查看详情。</p></div>
@@ -1264,19 +1419,21 @@ window.ROCKDATA = __DATA_JSON__;
       }
     });
     var h = kv("table_id", t.table_id) + kv("数据源", t.datasource) +
-      kv("库/Schema", t.schema_name) + kv("描述", t.description || "无") +
+      kv("库/Schema", t.schema_name) + semTableDescriptionBlock(t) +
       kv("上游表", ups.join("、") || "无") + kv("下游表", downs.join("、") || "无");
     h += "<h4>字段（" + cols.length + "）</h4>";
     if (cols.length) {
       h += "<table><tr><th>字段</th><th>类型</th><th>说明</th></tr>" +
         cols.map(function (c) {
-          return "<tr><td>" + esc(c.column_name) + (c.is_canonical ? " ★" : "") +
+          return "<tr><td>" + esc(c.column_name) +
+            (semIsCanonical(semFieldKey(t.table_id, c.column_name)) ? " ★" : "") +
             "</td><td>" + esc(c.data_type || "?") + "</td><td>" +
-            esc(c.description || "") + "</td></tr>";
+            semColumnDescriptionCell(t, c) + "</td></tr>";
         }).join("") + "</table>";
     } else {
       h += "<p>无字段信息（缺元数据）。</p>";
     }
+    h += semTableRelationshipsBlock(t);
     return h;
   }
 
@@ -1303,14 +1460,17 @@ window.ROCKDATA = __DATA_JSON__;
     return kv("字段", c.table_id + "#" + c.column_name) +
       kv("所属表", c.table_id) +
       kv("类型", c.data_type || "未知") +
-      kv("说明", c.description || "无") +
-      kv("标准字段", c.is_canonical ? "是" : "否") +
+      semFieldDescriptionBlock(c) +
       kv("上游字段", ups.join("；") || "无") +
-      kv("下游字段", downs.join("；") || "无");
+      kv("下游字段", downs.join("；") || "无") +
+      semCanonicalBlock(c) +
+      semFieldTransformsBlock(c) +
+      semFieldSynonymsBlock(c);
   }
 
-  function select(node) {
-    state.selected = node;
+  function renderDetail() {
+    var node = state.selected;
+    if (!node) { return; }
     var body = document.getElementById("detail-body");
     var kindName = { task: "任务节点", table: "表节点", field: "字段节点" }[node.kind] || "";
     var h = "<h3>" + esc(node.label) + "</h3><p class='kind'>" + esc(kindName) + "</p>" +
@@ -1319,6 +1479,12 @@ window.ROCKDATA = __DATA_JSON__;
     else if (node.kind === "table") { h += detailTable(node.ref); }
     else { h += detailField(node.ref); }
     body.innerHTML = h;
+  }
+
+  function select(node) {
+    state.selected = node;
+    if (typeof semClearEdit === "function") { semClearEdit(); }
+    renderDetail();
   }
 
   // ---------- tabs, search, main loop ----------
@@ -1345,6 +1511,7 @@ window.ROCKDATA = __DATA_JSON__;
       search.value = "";
       state.query = "";
       state.selected = null;
+      if (typeof semClearEdit === "function") { semClearEdit(); }
       var detailBody = document.getElementById("detail-body");
       if (detailBody) {
         detailBody.innerHTML = "<p>点击图中的节点查看详情。</p>";
@@ -1399,6 +1566,98 @@ window.ROCKDATA = __DATA_JSON__;
     }
   });
   syncToolbar();
+
+  // ---------- resizable detail panel / graph split ----------
+  var mainEl = document.getElementById("main");
+  var detailAside = document.getElementById("detail");
+  var panelResizer = document.getElementById("panel-resizer");
+  var DETAIL_MIN_WIDTH = 220;
+  var GRAPH_MIN_WIDTH = 280;
+  var RESIZER_WIDTH = 10;
+  var DETAIL_WIDTH_KEY = "rockdata-report-detail-width:" +
+    String((window.location && window.location.pathname) || "report.html");
+  var currentDetailWidth = 340;
+  var resizingDetail = false;
+
+  function mainMetrics() {
+    var rect = mainEl ? mainEl.getBoundingClientRect() : { left: 0, width: 1000 };
+    var width = typeof rect.width === "number" ? rect.width : 1000;
+    var left = typeof rect.left === "number" ? rect.left : 0;
+    var padLeft = 36;
+    var padRight = 18;
+    if (window.getComputedStyle && mainEl) {
+      try {
+        var cs = window.getComputedStyle(mainEl);
+        padLeft = parseFloat(cs.paddingLeft) || 0;
+        padRight = parseFloat(cs.paddingRight) || 0;
+      } catch (err) { /* ignore */ }
+    }
+    if (!(padLeft || padRight)) { padLeft = 18; padRight = 18; }
+    return {
+      innerWidth: Math.max(0, width - padLeft - padRight),
+      innerRight: left + width - padRight
+    };
+  }
+  function clampDetailWidth(width) {
+    var metrics = mainMetrics();
+    var minGraph = Math.min(
+      GRAPH_MIN_WIDTH, Math.max(0, metrics.innerWidth - RESIZER_WIDTH - 160)
+    );
+    var maxWidth = Math.max(120, metrics.innerWidth - RESIZER_WIDTH - minGraph);
+    var minWidth = Math.min(DETAIL_MIN_WIDTH, maxWidth);
+    if (typeof width !== "number" || !isFinite(width)) { width = currentDetailWidth || 340; }
+    return Math.max(minWidth, Math.min(width, maxWidth));
+  }
+  function applyDetailWidth(width, persist) {
+    var clamped = clampDetailWidth(width);
+    currentDetailWidth = clamped;
+    if (detailAside) {
+      detailAside.style.flexBasis = clamped + "px";
+      detailAside.style.width = clamped + "px";
+    }
+    if (persist) {
+      try { window.localStorage.setItem(DETAIL_WIDTH_KEY, String(clamped)); }
+      catch (err) { /* ignore */ }
+    }
+    if (views && views[active]) { views[active].resize(); }
+    return clamped;
+  }
+  function resizeMove(evt) {
+    if (!resizingDetail) { return; }
+    var metrics = mainMetrics();
+    var width = metrics.innerRight - evt.clientX - RESIZER_WIDTH / 2;
+    applyDetailWidth(width, false);
+    if (evt.preventDefault) { evt.preventDefault(); }
+  }
+  function resizeUp() {
+    if (!resizingDetail) { return; }
+    resizingDetail = false;
+    if (panelResizer) { panelResizer.classList.remove("dragging"); }
+    if (document.body && document.body.style) { document.body.style.cursor = ""; }
+    applyDetailWidth(currentDetailWidth, true);
+  }
+  var savedDetailWidth = null;
+  try {
+    savedDetailWidth = window.localStorage &&
+      window.localStorage.getItem(DETAIL_WIDTH_KEY);
+  } catch (err) { savedDetailWidth = null; }
+  if (savedDetailWidth) {
+    var parsedDetailWidth = parseFloat(savedDetailWidth);
+    if (isFinite(parsedDetailWidth)) { currentDetailWidth = parsedDetailWidth; }
+  }
+  applyDetailWidth(currentDetailWidth, false);
+  if (panelResizer) {
+    panelResizer.addEventListener("mousedown", function (evt) {
+      resizingDetail = true;
+      panelResizer.classList.add("dragging");
+      if (document.body && document.body.style) { document.body.style.cursor = "col-resize"; }
+      if (evt.preventDefault) { evt.preventDefault(); }
+    });
+  }
+  window.addEventListener("mousemove", resizeMove);
+  window.addEventListener("mouseup", resizeUp);
+
+  __SEMANTIC_JS__
 
   // ---------- search index / suggestions ----------
   var searchIndexCache = {};
@@ -1524,6 +1783,7 @@ window.ROCKDATA = __DATA_JSON__;
   });
 
   window.addEventListener("resize", function () {
+    applyDetailWidth(currentDetailWidth, false);
     Object.keys(views).forEach(function (key) { views[key].resize(); });
   });
 
@@ -1550,6 +1810,7 @@ def _render_html(data: dict) -> str:
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     return (
         _TEMPLATE.replace("__REPORT_HTML__", _render_report_section(data))
+        .replace("__SEMANTIC_JS__", SEMANTIC_JS)
         .replace("__DATA_JSON__", payload)
     )
 
