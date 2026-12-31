@@ -36,7 +36,8 @@
 
 - **语言**：Python 3.11+，uv / pip 安装；sqlglot（Spark/Hive 方言、列级血缘）、sqlite3、PyYAML。
 - **输入源 MVP**：DataWorks 导出目录（`.schedule.json` + `.sql` 等，all-dw-tasks 风格）+ 通用文本元数据（DDL / information_schema 导出 JSON、CSV）；调度平台 API、库元数据直连、实际血缘 API 作为后续 adapter，入口接口先定。
-- **构建**：默认增量（按文件内容哈希缓存，类似 graphify `--update`），`--force` 全量。调度依赖取自 `schedule.json` 的 inputs / nodeOutputs（已核实 6035 个节点有非空 inputs）；数据依赖由血缘的产出 / 消费关系推导。
+- **数据地图元数据同步（DLF）**：`rockdata table sync-metadata TABLE` 通过本机 `aliyun dataworks-public` CLI 拉取 Data Map 表描述与字段（实体 ID `dlf-table::ts_bigdata_dlf:<schema>::<table>`），结果写入 `output_dir/synced-metadata/<table_id>.json` 并由 build 在配置的 metadata_files 之后合并；字段列表整表替换（不追加血缘推断列，字段血缘边保留），同名空值沿用旧 metadata，表描述非空覆盖，overlay 优先；默认自动增量 build，支持 `--dry-run`/`--no-build`。静态 `report.html` 表节点详情面板仅对 `datasource=dlf` 显示「同步元数据」按钮，点击弹窗展示并复制/下载 `.sh` 命令（不引入服务端）。
+- **构建**：默认增量（按文件内容哈希缓存，每个任务只对自身引用表的 schema 敏感，类似 graphify `--update`），`--force` 全量。调度依赖取自 `schedule.json` 的 inputs / nodeOutputs（已核实 6035 个节点有非空 inputs）；数据依赖由血缘的产出 / 消费关系推导。
 - **MDL**：遵循开源 Wren MDL 格式，需通过 `wren context validate`；不要求能被 wren 直接执行查询。
 - **默认产物路径**：`rockdata-out/rockdata.db`（含 FTS5 及两图逻辑分表）、`mdl/generated` + `mdl/overlay` 合并的生效 MDL、`report.html`（任务依赖图 / 表字段血缘图两个独立力导向视图 tab + 统计 / 冲突 / 未解析报告 tab，自包含离线）、Markdown 报告、Cypher 与 JSON 导出、增量缓存。
 - **CLI 示例**：`build`、`table`、`field`、`lineage table/field`、`task show/deps`、`mdl join`、`conflict list`、`semantic pending --tables <pattern>`、`search`、`sql`、`export`。

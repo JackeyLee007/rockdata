@@ -40,6 +40,7 @@ class Config:
     sql_dialect: str = "spark"
     wren_data_source: str = "spark"
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    config_path: Path | None = None
 
 
 def load_config(path: Path) -> Config:
@@ -86,4 +87,5 @@ def load_config(path: Path) -> Config:
                 else None
             ),
         ),
+        config_path=path.resolve(),
     )

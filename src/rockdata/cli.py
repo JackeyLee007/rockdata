@@ -16,6 +16,11 @@ import click
 from rockdata.build import build as build_project
 from rockdata.config import load_config
 from rockdata.export import export_cypher, export_json
+from rockdata.metadata_sync import (
+    SyncMetadataError,
+    apply_synced_metadata_to_snapshot,
+    sync_table_metadata,
+)
 from rockdata.query import (
     QueryError,
     lineage_field,
@@ -324,6 +329,135 @@ def table_show(table_ref: str, config_path: Path, as_json: bool) -> None:
             click.echo(f"  {label}: {names}")
         else:
             click.echo(f"  {label}: none")
+
+
+@table.command("sync-metadata")
+@click.argument("table_ref")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Fetch metadata and print the change summary without writing or building.",
+)
+@click.option(
+    "--no-build",
+    is_flag=True,
+    help="Write the synced metadata file but skip the incremental build.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def table_sync_metadata(
+    table_ref: str,
+    config_path: Path,
+    dry_run: bool,
+    no_build: bool,
+    as_json: bool,
+) -> None:
+    """Fetch one DLF table's metadata from Data Map via the aliyun CLI."""
+    config = _query_config(config_path)
+    try:
+        result = sync_table_metadata(config, table_ref, dry_run=dry_run)
+    except SyncMetadataError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if not dry_run:
+        if no_build:
+            try:
+                report = apply_synced_metadata_to_snapshot(
+                    config, result["table_id"]
+                )
+            except SyncMetadataError as exc:
+                raise click.ClickException(str(exc)) from exc
+            result["snapshot_updated"] = bool(report["snapshot_updated"])
+            result["report_updated"] = bool(report["report_updated"])
+            result["report"] = report
+        elif result["written"]:
+            build_result = build_project(config)
+            result["built"] = True
+            result["build"] = {
+                "tasks": build_result.tasks,
+                "tasks_parsed": build_result.tasks_parsed,
+                "tasks_reused": build_result.tasks_reused,
+                "tables": build_result.tables,
+                "columns": build_result.columns,
+                "warnings": build_result.warnings,
+            }
+
+    if as_json:
+        _print_json(result)
+        return
+
+    changes = result["changes"]
+    prefix = "[dry-run] " if dry_run else ""
+    if dry_run:
+        click.echo(f"{prefix}table: {result['table_id']}")
+        click.echo(
+            f"{prefix}description changed: "
+            f"{'yes' if changes['table_description_changed'] else 'no'}"
+        )
+        click.echo(
+            f"{prefix}columns added={len(changes['columns_added'])} "
+            f"updated={len(changes['columns_updated'])} "
+            f"removed={len(changes['columns_removed'])} "
+            f"unchanged={changes['columns_unchanged']} "
+            f"reordered={'yes' if changes['columns_reordered'] else 'no'}"
+        )
+        click.echo(f"{prefix}no files written and build skipped")
+        return
+
+    if not result["written"]:
+        click.echo(
+            f"no metadata changes for {result['table_id']}; "
+            "synced file unchanged"
+        )
+        if result.get("snapshot_updated"):
+            click.echo(f"updated snapshot metadata for {result['table_id']}")
+        if result.get("report_updated"):
+            click.echo(
+                f"updated report for this table: {result['report']['report_html']}"
+            )
+        if result.get("snapshot_updated") or result.get("report_updated"):
+            click.echo(
+                "run 'rockdata build' to refresh lineage, MDL and search index"
+            )
+        else:
+            click.echo("build skipped")
+        return
+    click.echo(f"wrote synced metadata: {result['synced_file']}")
+    click.echo(
+        f"table {result['table_id']}: description "
+        f"{'updated' if changes['table_description_changed'] else 'unchanged'}, "
+        f"columns added={len(changes['columns_added'])} "
+        f"updated={len(changes['columns_updated'])} "
+        f"removed={len(changes['columns_removed'])} "
+        f"unchanged={changes['columns_unchanged']}"
+    )
+    masked = result["overlay_masked"]
+    if masked["tables"] or masked["columns"]:
+        click.echo(
+            f"overlay overrides: table descriptions={masked['tables']}, "
+            f"columns={masked['columns']} (report keeps overlay values)"
+        )
+    if result["built"]:
+        click.echo("incremental build complete; refresh report.html to view changes")
+    elif result.get("snapshot_updated") or result.get("report_updated"):
+        if result.get("snapshot_updated"):
+            click.echo(f"updated snapshot metadata for {result['table_id']}")
+        if result.get("report_updated"):
+            click.echo(
+                f"updated report for this table: {result['report']['report_html']}"
+            )
+        click.echo(
+            "run 'rockdata build' to refresh lineage, MDL and search index"
+        )
+    else:
+        click.echo("run 'rockdata build' to apply changes")
 
 
 @main.group()

@@ -217,11 +217,37 @@ def test_metadata_change_invalidates_incremental_parse_cache(tmp_path):
         encoding="utf-8",
     )
     result = build(cfg)
-    assert result.tasks_parsed == 2 and result.tasks_reused == 0
+    # Only t1 references ods.b; t2 keeps its cached parse.
+    assert result.tasks_parsed == 1 and result.tasks_reused == 1
     conn = sqlite3.connect(cfg.output_dir / "rockdata.db")
     assert conn.execute(
         "SELECT COUNT(*) FROM column_lineage WHERE task_id='t1' AND to_column='amt'"
     ).fetchone()[0] == 1
+
+
+def test_schema_change_reparses_only_referencing_tasks(tmp_path):
+    cfg = _make_project(tmp_path)
+    build(cfg)
+    meta = tmp_path / "meta.sql"
+    # An unreferenced table added to metadata invalidates no task.
+    meta.write_text(
+        "CREATE TABLE ods.unused (id BIGINT);"
+        + meta.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    assert build(cfg).tasks_reused == 2
+
+    # Changing a schema referenced only by t1 re-parses only t1.
+    meta.write_text(
+        meta.read_text(encoding="utf-8").replace(
+            "CREATE TABLE dwd.a",
+            "CREATE TABLE ods.b (id BIGINT, amt DECIMAL(18,2));"
+            " CREATE TABLE dwd.a",
+        ),
+        encoding="utf-8",
+    )
+    result = build(cfg)
+    assert (result.tasks_parsed, result.tasks_reused) == (1, 1)
 
 
 def test_defaults_and_dialect_invalidate_incremental_parse_cache(tmp_path):
@@ -243,3 +269,22 @@ def test_defaults_and_dialect_invalidate_incremental_parse_cache(tmp_path):
     result = build(changed_dialect)
     assert result.tasks_parsed == 2 and result.tasks_reused == 0
     assert build(changed_dialect).tasks_reused == 2
+
+
+def test_metadata_cache_persists_across_builds(tmp_path, monkeypatch):
+    import rockdata.adapters.metadata as metadata_module
+
+    cfg = _make_project(tmp_path)
+    build(cfg)
+    real_parse = metadata_module.sqlglot.parse_one
+    calls: list[str] = []
+
+    def counting_parse(raw, *args, **kwargs):
+        if isinstance(raw, str) and raw.lstrip().upper().startswith("CREATE"):
+            calls.append(raw)
+        return real_parse(raw, *args, **kwargs)
+
+    monkeypatch.setattr(metadata_module.sqlglot, "parse_one", counting_parse)
+    result = build(cfg)
+    assert result.tasks_reused == 2
+    assert calls == []

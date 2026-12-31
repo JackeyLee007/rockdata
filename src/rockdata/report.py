@@ -277,6 +277,7 @@ def _gather(db_path: Path) -> dict:
         "hub_tasks": hub_tasks,
         "isolated_tables": isolated_tables,
         "missing_metadata": missing_metadata,
+        "config_path": meta.get("config_path", ""),
         **overlay_baseline,
     }
 
@@ -600,6 +601,12 @@ header h1 { font-size: 16px; margin: 0 0 8px 0; font-weight: 600; }
 #detail .focus-btn { margin: 2px 0 8px 0; padding: 5px 10px; border: 1px solid #1d4ed8;
                      background: #eff6ff; color: #1d4ed8; border-radius: 6px; font-size: 12px;
                      cursor: pointer; }
+#detail .sync-meta-btn { margin: 2px 0 8px 6px; padding: 5px 10px; border: 1px solid #1d4ed8;
+                         background: #eff6ff; color: #1d4ed8; border-radius: 6px; font-size: 12px;
+                         cursor: pointer; }
+#semantic-dialog .sem-cmd { background: #0f172a; color: #e2e8f0; padding: 8px;
+                            border-radius: 6px; font-size: 12px; white-space: pre-wrap;
+                            word-break: break-all; }
 main { display: flex; align-items: stretch; gap: 0; padding: 10px 18px; }
 #panel-resizer { flex: 0 0 10px; cursor: col-resize; position: relative; touch-action: none; }
 #panel-resizer::before { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px;
@@ -1475,6 +1482,10 @@ window.ROCKDATA = __DATA_JSON__;
     var kindName = { task: "任务节点", table: "表节点", field: "字段节点" }[node.kind] || "";
     var h = "<h3>" + esc(node.label) + "</h3><p class='kind'>" + esc(kindName) + "</p>" +
       "<button class='focus-btn' type='button'>设为中心</button>";
+    if (node.kind === "table" && node.ref && node.ref.datasource === "dlf") {
+      h += "<button class='sync-meta-btn' type='button' data-sync-table='" +
+        esc(node.ref.table_id) + "'>同步元数据</button>";
+    }
     if (node.kind === "task") { h += detailTask(node.ref); }
     else if (node.kind === "table") { h += detailTable(node.ref); }
     else { h += detailField(node.ref); }

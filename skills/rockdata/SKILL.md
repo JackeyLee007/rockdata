@@ -42,6 +42,7 @@ description: >-
 | --- | --- |
 | 找对象（表/字段/任务/模型） | `rockdata search "关键词" --json`（FTS5 全文 + 名称，短词自动回退名称检索；`--limit N` 控制条数） |
 | 表含义与字段清单 | `rockdata table show <表> --json`（描述、列、产出/消费该表的任务） |
+| 同步 DLF 表元数据 | `rockdata table sync-metadata <表> --json`（需已配置 aliyun CLI；默认拉取数据地图后增量 build；`--dry-run` 预览，`--no-build` 只写文件） |
 | 字段含义、标准字段与冲突 | `rockdata field show <表.字段> --json`（描述、来源、是否 canonical、冲突列表） |
 | 字段级血缘（来源+加工口径） | `rockdata lineage field <表.字段> --up 3 --down 0 --json`（上游边含 `expression` 与 `expr_description`）；查下游改 `--down 3 --up 0` |
 | 表级血缘 | `rockdata lineage table <表> --up 1 --down 1 --json` |

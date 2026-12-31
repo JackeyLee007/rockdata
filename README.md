@@ -59,7 +59,7 @@ logging:                                # 可选；以下为默认值
 ## 构建
 
 ```bash
-uv run rockdata build            # 增量：任务 SQL + 元数据 schema + 解析配置未变时复用缓存
+uv run rockdata build            # 增量：任务 SQL + 解析配置 + 任务所引用表的 schema 未变时复用缓存
 uv run rockdata build --force    # 全量重建
 uv run rockdata build --workers 10  # 并发解析线程数（默认 10，别名 --concurrency）
 uv run rockdata build --json     # 机器可读计数、警告与产物路径
@@ -88,6 +88,7 @@ DDL 元数据按语句拆分解析（兼容缺分号、字符串/注释内分号
 | `rockdata build [--force] [--workers N] [--log-level LEVEL] [--log-file PATH]` | 构建快照 |
 | `rockdata search QUERY [--limit N]` | 全文/名称搜索表、字段、任务、模型 |
 | `rockdata table show TABLE` | 表详情：描述、列、产出/消费任务 |
+| `rockdata table sync-metadata TABLE [--dry-run] [--no-build]` | 通过 aliyun CLI 从数据地图同步单个 DLF 表元数据（默认增量重建） |
 | `rockdata field show TABLE.COLUMN` | 字段详情：描述、来源、canonical、冲突 |
 | `rockdata lineage table TABLE [--up N] [--down N]` | 表级血缘 |
 | `rockdata lineage field TABLE.COLUMN [--up N] [--down N]` | 字段级血缘（表达式 + 口径说明） |
@@ -116,9 +117,34 @@ rockdata-out/
 │   └── effective/           # 合并后的有效 MDL（生成层 + 覆盖层）
 ├── report.html              # 自包含 HTML 力导向图报告（任务依赖图 + 表/字段血缘图）
 ├── report.md                # Markdown 报告
+├── synced-metadata/         # 从数据地图同步的每表元数据 JSON（build 自动加载）
 ├── logs/rockdata.log        # 运行日志（时间/级别/类或模块/方法/文件名行号）
 └── exports/                 # Neo4j Cypher / JSON 图导出
 ```
+
+## 从数据地图同步表元数据（DLF）
+
+前提：本机已安装 `aliyun` CLI 并配置好 AK（沿用 aliyun CLI 当前 profile/region，
+rockdata 不保存凭据、不新增 aliyun 配置）。
+
+在 `report.html` 的血缘图中点击 `datasource=dlf` 的表节点，详情面板会显示「同步元数据」
+按钮：弹窗展示命令并支持复制/下载 `.sh` 脚本（脚本内嵌当前 `rockdata.config.yaml` 绝对路径），
+在终端执行后刷新报告即可看到结果。命令本身：
+
+```bash
+rockdata table sync-metadata 'dlf.spark_catalog.ads_pub.ads_fact_day_org_kpi' [--dry-run] [--no-build] [--json]
+```
+
+- 表必须已存在于 `rockdata.db`（支持 2-4 段缩写）；仅支持 `datasource=dlf`。
+- 数据地图实体 ID 按 `dlf-table::ts_bigdata_dlf:<schema>::<table>` 构造，调用
+  `aliyun dataworks-public get-table` 与分页的 `list-columns`。
+- 映射：`Table.Comment` → 表描述；`Name/Type/Comment/Position` → 字段名、类型、注释与顺序。
+  字段列表整表替换（移除旧 metadata 中未返回的列，且不追加字段血缘推断列；字段血缘边保留）。
+  同名已有字段的 Type/Comment 在 Data Map 为空时沿用旧 metadata 值；表描述非空覆盖、空值保留旧值。
+- 结果按表写入 `rockdata-out/synced-metadata/<table_id>.json`；`rockdata build` 自动加载并在
+  配置的 `metadata_files` 之后合并。`description_source` 仍为 `metadata`，overlay 人工/LLM 语义优先。
+- 默认拉取后自动执行增量 `rockdata build`；`--dry-run` 只打印变更摘要，无变化时跳过写入与构建；
+  `--no-build` 只写文件。数据地图返回 0 个字段视为异常并保留旧元数据。
 
 重新 `rockdata build` 不会覆盖 overlay 中的人工语义（标准字段声明、手写 join、
 LLM 补的描述）；generated / effective 会整体清理重建，已删除的模型或 cube 不会残留。版本管理交给 Git。

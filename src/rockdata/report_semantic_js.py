@@ -15,6 +15,7 @@ SEMANTIC_JS = r"""
   var SEM_EDIT = null;
   var SEM_PENDING_DRAFT = null;
   var SEM_DIALOG_FILES = [];
+  var SEM_SYNC_TABLE = null;
   var SEM_MESSAGE = "";
 
   function semClone(value) {
@@ -1435,6 +1436,15 @@ SEMANTIC_JS = r"""
       semHideModelOptions();
       return;
     }
+    var syncButton = target.closest(".sync-meta-btn");
+    if (syncButton) {
+      var syncTableId = syncButton.getAttribute("data-sync-table");
+      var syncTable = (DATA.tables || []).filter(function (t) {
+        return t.table_id === syncTableId;
+      })[0];
+      if (syncTable) { semShowSyncMetadataDialog(syncTable); }
+      return;
+    }
     var btn = target.closest("[data-sem-action]");
     if (!btn) { return; }
     var action = btn.getAttribute("data-sem-action");
@@ -1564,8 +1574,8 @@ SEMANTIC_JS = r"""
       return includeAll || changed[file.name];
     });
   }
-  function semDownloadFile(name, content) {
-    var blob = new Blob([content], { type: "text/yaml;charset=utf-8" });
+  function semDownloadFile(name, content, mime) {
+    var blob = new Blob([content], { type: mime || "text/yaml;charset=utf-8" });
     var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
     a.href = url;
@@ -1575,14 +1585,43 @@ SEMANTIC_JS = r"""
     document.body.removeChild(a);
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
   }
-  function semCopyText(text) {
+  function semCopyText(text, okMessage) {
     if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
       return navigator.clipboard.writeText(text).then(function () {
-        SEM_MESSAGE = "已复制 YAML 到剪贴板";
+        SEM_MESSAGE = okMessage || "已复制 YAML 到剪贴板";
         syncSemanticChrome();
       });
     }
     return Promise.reject(new Error("当前浏览器不支持剪贴板 API"));
+  }
+  function semShellQuote(value) {
+    return "'" + String(value).replace(/'/g, "'\\''") + "'";
+  }
+  function semSyncCommand(table) {
+    return "rockdata table sync-metadata " + semShellQuote(table.table_id);
+  }
+  function semSyncScript(table) {
+    var cmd = semSyncCommand(table);
+    var configPath = DATA && DATA.config_path ? String(DATA.config_path) : "";
+    if (configPath) { cmd += " --config " + semShellQuote(configPath); }
+    return "#!/usr/bin/env bash\nset -euo pipefail\nexec " + cmd + "\n";
+  }
+  function semSyncScriptName(table) {
+    return "sync-metadata-" + String(table.table_id).replace(/[^A-Za-z0-9._-]/g, "_") + ".sh";
+  }
+  function semShowSyncMetadataDialog(table) {
+    SEM_SYNC_TABLE = table;
+    var dialog = document.getElementById("semantic-dialog");
+    dialog.innerHTML = "<div class='panel'><h3>同步元数据</h3>" +
+      "<p class='sem-dialog-hint'>使用本机已配置的 aliyun CLI 从数据地图拉取当前表元数据。" +
+      "复制或下载命令后在项目终端运行，完成后刷新本页查看结果。</p>" +
+      "<pre class='sem-cmd'>" + esc(semSyncCommand(table)) + "</pre>" +
+      "<div class='sem-form-actions'>" +
+      "<button type='button' class='sem-btn sem-btn-primary' data-dialog-action='sync-copy'>复制命令</button>" +
+      "<button type='button' class='sem-btn' data-dialog-action='sync-download'>下载 .sh</button>" +
+      "<button type='button' class='sem-btn' data-dialog-action='close'>关闭</button>" +
+      "</div></div>";
+    dialog.classList.add("open");
   }
   function semShowExportDialog() {
     var files = semChangedFileList(false);
@@ -1618,6 +1657,23 @@ SEMANTIC_JS = r"""
     try {
       if (action === "close") {
         dialog.classList.remove("open");
+        return;
+      }
+      if (action === "sync-copy") {
+        if (!SEM_SYNC_TABLE) { return; }
+        semCopyText(semSyncCommand(SEM_SYNC_TABLE), "已复制同步命令到剪贴板").catch(function (err) {
+          SEM_MESSAGE = err.message;
+          syncSemanticChrome();
+        });
+        return;
+      }
+      if (action === "sync-download") {
+        if (!SEM_SYNC_TABLE) { return; }
+        semDownloadFile(
+          semSyncScriptName(SEM_SYNC_TABLE),
+          semSyncScript(SEM_SYNC_TABLE),
+          "text/x-shellscript;charset=utf-8"
+        );
         return;
       }
       if (action === "download") {

@@ -39,6 +39,7 @@ SCHEMA_VERSION = "1"
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_cache(source_file TEXT PRIMARY KEY, content_hash TEXT NOT NULL, parsed_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS metadata_cache(fingerprint TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS parse_progress(worker TEXT PRIMARY KEY, task_index INTEGER NOT NULL, total_tasks INTEGER NOT NULL,
   task_id TEXT NOT NULL, task_name TEXT NOT NULL, source_file TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks(task_id TEXT PRIMARY KEY, name TEXT NOT NULL, project TEXT, path TEXT, datasource TEXT,
@@ -312,6 +313,35 @@ def write_source_cache(db_path: Path, entries: dict[str, tuple[str, str]]) -> No
             [(f, h, j) for f, (h, j) in entries.items()],
         )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def read_metadata_cache(db_path: Path) -> dict[str, str]:
+    """Return the per-table metadata cache as ``fingerprint -> payload_json``."""
+    conn = _connect(db_path)
+    try:
+        _ensure_schema(conn)
+        rows = conn.execute(
+            "SELECT fingerprint, payload_json FROM metadata_cache"
+        ).fetchall()
+        return {r[0]: r[1] for r in rows}
+    finally:
+        conn.close()
+
+
+def write_metadata_cache(db_path: Path, entries: dict[str, str]) -> None:
+    """Replace the per-table metadata cache with ``entries``."""
+    conn = _connect(db_path)
+    try:
+        _ensure_schema(conn)
+        with conn:
+            conn.execute("DELETE FROM metadata_cache")
+            conn.executemany(
+                "INSERT OR REPLACE INTO metadata_cache(fingerprint, payload_json)"
+                " VALUES (?,?)",
+                list(entries.items()),
+            )
     finally:
         conn.close()
 

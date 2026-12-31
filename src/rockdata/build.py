@@ -34,7 +34,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rockdata.adapters.dataworks import discover_tasks
-from rockdata.adapters.metadata import load_metadata_files
+from rockdata.adapters.metadata import (
+    load_metadata_files,
+    load_synced_metadata,
+    merge_synced_metadata,
+    synced_metadata_dir,
+)
 from rockdata.config import Config
 from rockdata.conflicts import canonical_field_set, detect_conflicts
 from rockdata.ids import (
@@ -66,34 +71,83 @@ from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
 from rockdata.store import (
     SCHEMA_VERSION,
     CheckpointStore,
+    read_metadata_cache,
     read_source_cache,
+    write_metadata_cache,
     write_snapshot,
     write_source_cache,
 )
 
-_PARSE_CACHE_VERSION = "3"
+_PARSE_CACHE_VERSION = "4"
 
 
-def _parse_fingerprint(
-    config: Config, table_schemas: dict[str, list[str]]
+def _referenced_table_ids(parsed: ParsedTask) -> set[str]:
+    """Table ids a task's parse result depends on (same set as ``_table_ids``)."""
+    referenced = {str(table_id) for table_id in parsed.source_tables}
+    referenced.update(str(table_id) for table_id in parsed.output_tables)
+    for join in parsed.joins:
+        referenced.add(str(join.left_table))
+        referenced.add(str(join.right_table))
+    return referenced
+
+
+def _schema_name_index(
+    table_schemas: dict[str, list[str]],
+) -> dict[tuple[str, str], list[str]]:
+    """Map ``(schema, table)`` to table ids, mirroring sqlparser's schema map.
+
+    The parser resolves schemas by ``(schema, table)`` only, so every
+    metadata entry sharing that pair can influence a referenced table.
+    """
+    index: dict[tuple[str, str], list[str]] = {}
+    for key in sorted(table_schemas):
+        parts = key.split(".")
+        if len(parts) == 4:
+            schema, table = parts[2], parts[3]
+        elif len(parts) == 2:
+            schema, table = parts[0], parts[1]
+        else:
+            continue
+        index.setdefault((schema, table), []).append(key)
+    return index
+
+
+def _task_fingerprint(
+    *,
+    source_hash: str,
+    parsed: ParsedTask,
+    config: Config,
+    table_schemas: dict[str, list[str]],
+    schema_index: dict[tuple[str, str], list[str]],
 ) -> str:
-    """Fingerprint every deterministic input to task SQL parsing."""
+    """Per-task parse fingerprint: only this task's own inputs.
+
+    Hashes the task source content, parser/config context and the schemas
+    of the tables this task references (nothing global).
+    """
+    keys: set[str] = set()
+    for table_id in _referenced_table_ids(parsed):
+        parts = table_id.split(".")
+        if len(parts) == 4:
+            schema, table = parts[2], parts[3]
+        elif len(parts) == 2:
+            schema, table = parts[0], parts[1]
+        else:
+            continue
+        keys.update(schema_index.get((schema, table), ()))
     payload = {
         "parser_version": _PARSE_CACHE_VERSION,
+        "source_hash": source_hash,
         "defaults": {
             "datasource": config.defaults.datasource,
             "catalog": config.defaults.catalog,
             "schema": config.defaults.schema,
         },
         "dialect": config.sql_dialect,
-        "table_schemas": table_schemas,
+        "table_schemas": {key: table_schemas[key] for key in sorted(keys)},
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-
-
-def _cache_hash(source_hash: str, fingerprint: str) -> str:
-    return hashlib.sha256(f"{source_hash}:{fingerprint}".encode()).hexdigest()
 
 
 @dataclass
@@ -125,11 +179,11 @@ def build(
 ) -> BuildResult:
     """Run the full pipeline and write the graph snapshot.
 
-    With ``force=False``, tasks whose source hash and parser/metadata/config
-    fingerprint match the parse cache are reused instead of re-parsed.
-    Pending tasks are parsed by ``workers`` threads; each completed task is
-    checkpointed immediately so an interrupted build resumes where it left
-    off.
+    With ``force=False``, tasks whose source hash, parser/config fingerprint
+    and the schemas of the tables they reference match the parse cache are
+    reused instead of re-parsed.  Pending tasks are parsed by ``workers``
+    threads; each completed task is checkpointed immediately so an
+    interrupted build resumes where it left off.
     """
     if workers < 1:
         raise ValueError("workers must be at least 1")
@@ -151,12 +205,30 @@ def build(
     db_path = config.output_dir / "rockdata.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    metadata = load_metadata_files(config.metadata_files, config.defaults)
+    metadata_cache = read_metadata_cache(db_path)
+    fresh_metadata_cache: dict[str, str] = {}
+    metadata = load_metadata_files(
+        config.metadata_files,
+        config.defaults,
+        cache=metadata_cache,
+        fresh_cache=fresh_metadata_cache,
+    )
+    synced = load_synced_metadata(
+        synced_metadata_dir(config.output_dir),
+        config.defaults,
+        cache=metadata_cache,
+        fresh_cache=fresh_metadata_cache,
+    )
+    synced_tables = merge_synced_metadata(metadata, synced)
+    write_metadata_cache(db_path, fresh_metadata_cache)
     logger.info(
-        "metadata loaded tables=%d files=%d errors=%d",
+        "metadata loaded tables=%d files=%d errors=%d synced_tables=%d"
+        " cache_entries=%d",
         len(metadata.tables),
         len(config.metadata_files),
         len(metadata.errors),
+        len(synced_tables),
+        len(fresh_metadata_cache),
     )
     schedule_errors: list[str] = []
     tasks = discover_tasks(
@@ -178,34 +250,42 @@ def build(
     cache: dict[str, tuple[str, str]] = {} if force else read_source_cache(db_path)
     parsed_by_task: dict[str, ParsedTask] = {}
     fresh_cache: dict[str, tuple[str, str]] = {}
-    fingerprint = _parse_fingerprint(config, table_schemas)
+    schema_index = _schema_name_index(table_schemas)
     logger.debug(
-        "parse cache fingerprint=%s cached_files=%d",
-        fingerprint,
+        "parse cache tables=%d cached_files=%d",
+        len(table_schemas),
         len(cache),
     )
     tasks_parsed = 0
     tasks_reused = 0
-    pending: list[tuple[int, TaskRecord, str]] = []
+    pending: list[tuple[int, TaskRecord]] = []
     for index, task in enumerate(tasks, start=1):
-        cache_hash = _cache_hash(task.source_hash, fingerprint)
         cached = cache.get(task.source_file)
-        if cached is not None and cached[0] == cache_hash:
-            parsed_by_task[task.task_id] = parsed_from_json(cached[1])
-            fresh_cache[task.source_file] = cached
-            tasks_reused += 1
-            workflow, directory = task_location(task)
-            logger.info(
-                "processing task task=%s id=%s type=%s workflow=%s dir=%s"
-                " mode=reused",
-                task.name,
-                task.task_id,
-                task.language or "unknown",
-                workflow or "-",
-                directory,
+        if cached is not None:
+            cached_parsed = parsed_from_json(cached[1])
+            cache_hash = _task_fingerprint(
+                source_hash=task.source_hash,
+                parsed=cached_parsed,
+                config=config,
+                table_schemas=table_schemas,
+                schema_index=schema_index,
             )
-        else:
-            pending.append((index, task, cache_hash))
+            if cached[0] == cache_hash:
+                parsed_by_task[task.task_id] = cached_parsed
+                fresh_cache[task.source_file] = cached
+                tasks_reused += 1
+                workflow, directory = task_location(task)
+                logger.info(
+                    "processing task task=%s id=%s type=%s workflow=%s dir=%s"
+                    " mode=reused",
+                    task.name,
+                    task.task_id,
+                    task.language or "unknown",
+                    workflow or "-",
+                    directory,
+                )
+                continue
+        pending.append((index, task))
 
     checkpoint = CheckpointStore(db_path)
     try:
@@ -226,12 +306,12 @@ def build(
 
             def _parse_chunk(
                 worker_id: int,
-                chunk: list[tuple[int, TaskRecord, str]],
+                chunk: list[tuple[int, TaskRecord]],
             ) -> list[tuple[TaskRecord, str, ParsedTask, str]]:
                 worker = f"T{worker_id}"
                 chunk_total = len(chunk)
                 results: list[tuple[TaskRecord, str, ParsedTask, str]] = []
-                for local_index, (_global_index, task, cache_hash) in enumerate(
+                for local_index, (_global_index, task) in enumerate(
                     chunk, start=1
                 ):
                     if stop_event.is_set():
@@ -257,6 +337,13 @@ def build(
                         dialect=config.sql_dialect,
                     )
                     parsed_json = parsed_to_json(parsed)
+                    cache_hash = _task_fingerprint(
+                        source_hash=task.source_hash,
+                        parsed=parsed,
+                        config=config,
+                        table_schemas=table_schemas,
+                        schema_index=schema_index,
+                    )
                     checkpoint.record(
                         source_file=task.source_file,
                         content_hash=cache_hash,
@@ -273,7 +360,7 @@ def build(
             # Split pending tasks into contiguous chunks of (near-)equal size,
             # one chunk per worker, so every thread only handles its own share.
             base_size, extra = divmod(len(pending), worker_count)
-            chunks: list[tuple[int, list[tuple[int, TaskRecord, str]]]] = []
+            chunks: list[tuple[int, list[tuple[int, TaskRecord]]]] = []
             start = 0
             for chunk_number in range(worker_count):
                 size = base_size + (1 if chunk_number < extra else 0)
@@ -318,7 +405,9 @@ def build(
     # --- assemble graphs -----------------------------------------------------
     slots = _assemble_slots(tasks, parsed_by_task)
     task_deps = _assemble_deps(tasks, parsed_by_task)
-    tables, columns = _assemble_tables_columns(parsed_by_task, metadata.tables)
+    tables, columns = _assemble_tables_columns(
+        parsed_by_task, metadata.tables, synced_tables=synced_tables
+    )
     table_lineage, column_lineage = _assemble_lineage(tasks, parsed_by_task)
     unparsed = [
         UnparsedRow(
@@ -425,6 +514,7 @@ def build(
             "default_datasource": config.defaults.datasource,
             "default_catalog": config.defaults.catalog,
             "default_schema": config.defaults.schema,
+            "config_path": str(config.config_path) if config.config_path else "",
         },
     )
     write_source_cache(db_path, fresh_cache)
@@ -579,6 +669,7 @@ def _assemble_deps(
 def _assemble_tables_columns(
     parsed_by_task: dict[str, ParsedTask],
     metadata_tables: dict[str, TableMeta],
+    synced_tables: set[str] | None = None,
 ) -> tuple[list[TableRow], list[ColumnRow]]:
     """Assemble lineage-graph nodes from parsed tasks plus text metadata.
 
@@ -638,6 +729,10 @@ def _assemble_tables_columns(
     for column in columns:
         column_counts[column.table_id] = column_counts.get(column.table_id, 0) + 1
     for key in sorted(inferred):
+        if synced_tables and key in synced_tables:
+            # Tables synced from Data Map use exactly the Data Map column
+            # list; inferred columns not present there are not appended.
+            continue
         meta = metadata_tables.get(key)
         known = (
             {normalize_identifier(c.name) for c in meta.columns}

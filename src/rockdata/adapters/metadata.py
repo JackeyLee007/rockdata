@@ -12,6 +12,7 @@ JSON/CSV for business comments).
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -20,11 +21,18 @@ import sqlglot
 from sqlglot import exp
 
 from rockdata.config import ProjectDefaults
-from rockdata.ids import InvalidTableId, TableId, normalize_table_id
+from rockdata.ids import (
+    InvalidTableId,
+    TableId,
+    normalize_table_id,
+    table_id_from_str,
+)
 from rockdata.models import ColumnMeta, MetadataLoadResult, TableMeta
 
 _DDL_SUFFIXES = {".sql", ".ddl"}
 _METADATA_SUFFIXES = (".sql", ".ddl", ".json", ".csv")
+SYNCED_METADATA_DIRNAME = "synced-metadata"
+_METADATA_CACHE_VERSION = "1"
 
 _CSV_COLUMNS = ("table", "column", "type", "comment", "table_comment")
 
@@ -134,8 +142,90 @@ def _statement_error_line(start_line: int, exc: Exception) -> int:
     return start_line
 
 
+def _metadata_cache_fingerprint(
+    kind: str, defaults: ProjectDefaults, payload: str
+) -> str:
+    """Per-table-definition cache key: raw definition + parse context."""
+    blob = json.dumps(
+        {
+            "version": _METADATA_CACHE_VERSION,
+            "kind": kind,
+            "defaults": {
+                "datasource": defaults.datasource,
+                "catalog": defaults.catalog,
+                "schema": defaults.schema,
+            },
+            "payload": payload,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _encode_contributions(
+    items: list[tuple[TableId, str, list[ColumnMeta]]],
+) -> str:
+    return json.dumps(
+        [
+            {
+                "table": str(table_id),
+                "description": description,
+                "columns": [
+                    {"name": c.name, "type": c.type, "comment": c.comment}
+                    for c in columns
+                ],
+            }
+            for table_id, description, columns in items
+        ],
+        ensure_ascii=False,
+    )
+
+
+def _decode_contributions(
+    text: str,
+) -> list[tuple[TableId, str, list[ColumnMeta]]]:
+    return [
+        (
+            table_id_from_str(item["table"]),
+            str(item.get("description") or ""),
+            [
+                ColumnMeta(
+                    str(c.get("name") or ""),
+                    str(c.get("type") or ""),
+                    str(c.get("comment") or ""),
+                )
+                for c in item.get("columns") or []
+            ],
+        )
+        for item in json.loads(text)
+    ]
+
+
+def _apply_unit(
+    tables: dict[str, TableMeta],
+    unit_tables: dict[str, TableMeta],
+) -> None:
+    for meta in unit_tables.values():
+        _merge_table(tables, meta.table_id, meta.description, meta.columns)
+
+
+def _apply_cached(
+    tables: dict[str, TableMeta],
+    payload: str,
+) -> int:
+    unit = _decode_contributions(payload)
+    for table_id, description, columns in unit:
+        _merge_table(tables, table_id, description, columns)
+    return len(unit)
+
+
 def load_metadata_files(
-    paths: list[Path], defaults: ProjectDefaults
+    paths: list[Path],
+    defaults: ProjectDefaults,
+    *,
+    cache: dict[str, str] | None = None,
+    fresh_cache: dict[str, str] | None = None,
 ) -> MetadataLoadResult:
     """Load table metadata from files or directories.
 
@@ -144,12 +234,73 @@ def load_metadata_files(
     for deterministic merge order). The result's ``tables`` dict is keyed
     by the four-part ``str(TableId)``; unreadable or unparsable inputs are
     reported in ``errors`` and never raised.
+
+    ``cache`` maps per-table-definition fingerprints to serialized parsed
+    contributions; matching definitions are restored without re-parsing
+    their metadata. ``fresh_cache`` (when given) collects every entry used
+    or produced by this load, for persistence.
     """
     tables: dict[str, TableMeta] = {}
     errors: list[str] = []
     for path in _expand_paths(paths, errors):
-        _load_file(path, defaults, tables, errors)
+        _load_file(
+            path, defaults, tables, errors, cache, fresh_cache
+        )
     return MetadataLoadResult(tables=tables, errors=errors)
+
+
+def synced_metadata_dir(output_dir: Path) -> Path:
+    """Directory holding per-table Data Map metadata synced by the CLI."""
+    return Path(output_dir) / SYNCED_METADATA_DIRNAME
+
+
+def load_synced_metadata(
+    sync_dir: Path,
+    defaults: ProjectDefaults,
+    *,
+    cache: dict[str, str] | None = None,
+    fresh_cache: dict[str, str] | None = None,
+) -> MetadataLoadResult:
+    """Load ``synced-metadata/*.json`` files (empty result if dir absent)."""
+    sync_dir = Path(sync_dir)
+    if not sync_dir.is_dir():
+        return MetadataLoadResult(tables={}, errors=[])
+    return load_metadata_files(
+        [sync_dir], defaults, cache=cache, fresh_cache=fresh_cache
+    )
+
+
+def merge_synced_metadata(
+    base: MetadataLoadResult, synced: MetadataLoadResult
+) -> set[str]:
+    """Apply synced metadata onto ``base`` with full column replacement.
+
+    For tables present in ``synced`` their column list becomes authoritative
+    (ordered as stored in the sync JSON). A non-empty synced table
+    description overrides the description from configured metadata sources;
+    an empty synced description keeps the previous description. Returns the
+    set of table ids whose column list was replaced.
+    """
+    replaced: set[str] = set()
+    for key, meta in synced.tables.items():
+        replaced.add(key)
+        existing = base.tables.get(key)
+        if existing is None:
+            base.tables[key] = TableMeta(
+                table_id=meta.table_id,
+                description=meta.description,
+                columns=[
+                    ColumnMeta(c.name, c.type, c.comment) for c in meta.columns
+                ],
+            )
+            continue
+        if meta.description:
+            existing.description = meta.description
+        existing.columns = [
+            ColumnMeta(c.name, c.type, c.comment) for c in meta.columns
+        ]
+    base.errors.extend(synced.errors)
+    return replaced
 
 
 def _expand_paths(paths: list[Path], errors: list[str]) -> list[Path]:
@@ -175,6 +326,8 @@ def _load_file(
     defaults: ProjectDefaults,
     tables: dict[str, TableMeta],
     errors: list[str],
+    cache: dict[str, str] | None = None,
+    fresh_cache: dict[str, str] | None = None,
 ) -> None:
     suffix = path.suffix.lower()
     try:
@@ -184,11 +337,11 @@ def _load_file(
         return
     try:
         if suffix in _DDL_SUFFIXES:
-            _parse_ddl(path, text, defaults, tables, errors)
+            _parse_ddl(path, text, defaults, tables, errors, cache, fresh_cache)
         elif suffix == ".json":
-            _parse_json(path, text, defaults, tables, errors)
+            _parse_json(path, text, defaults, tables, errors, cache, fresh_cache)
         elif suffix == ".csv":
-            _parse_csv(path, text, defaults, tables, errors)
+            _parse_csv(path, text, defaults, tables, errors, cache, fresh_cache)
         else:
             errors.append(f"{path}: unsupported metadata extension {suffix!r}")
     except Exception as exc:  # noqa: BLE001 - record, never raise
@@ -201,10 +354,22 @@ def _parse_ddl(
     defaults: ProjectDefaults,
     tables: dict[str, TableMeta],
     errors: list[str],
+    cache: dict[str, str] | None = None,
+    fresh_cache: dict[str, str] | None = None,
 ) -> None:
     parsed_any = False
     had_failure = False
     for start_line, raw in _split_ddl_statements(text):
+        fingerprint = _metadata_cache_fingerprint("ddl", defaults, raw)
+        if cache is not None and fingerprint in cache:
+            payload = cache[fingerprint]
+            if fresh_cache is not None:
+                fresh_cache[fingerprint] = payload
+            if _apply_cached(tables, payload):
+                parsed_any = True
+            continue
+        unit_tables: dict[str, TableMeta] = {}
+        unit_errors: list[str] = []
         try:
             statement = sqlglot.parse_one(raw, read="spark")
         except sqlglot.errors.SqlglotError as exc:
@@ -223,7 +388,16 @@ def _parse_ddl(
             if (create.kind or "").upper() != "TABLE":
                 continue
             parsed_any = True
-            _load_ddl_create(path, create, defaults, tables, errors)
+            _load_ddl_create(path, create, defaults, unit_tables, unit_errors)
+        errors.extend(unit_errors)
+        _apply_unit(tables, unit_tables)
+        if not unit_errors and fresh_cache is not None:
+            fresh_cache[fingerprint] = _encode_contributions(
+                [
+                    (meta.table_id, meta.description, meta.columns)
+                    for meta in unit_tables.values()
+                ]
+            )
     if not parsed_any and not had_failure:
         errors.append(f"{path}: no CREATE TABLE statement found")
 
@@ -289,6 +463,8 @@ def _parse_json(
     defaults: ProjectDefaults,
     tables: dict[str, TableMeta],
     errors: list[str],
+    cache: dict[str, str] | None = None,
+    fresh_cache: dict[str, str] | None = None,
 ) -> None:
     try:
         doc = json.loads(text)
@@ -310,6 +486,18 @@ def _parse_json(
         if not raw_name:
             errors.append(f"{path}: tables[{index}] missing 'table'")
             continue
+        canonical = json.dumps(
+            entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+        fingerprint = _metadata_cache_fingerprint("json", defaults, canonical)
+        if cache is not None and fingerprint in cache:
+            payload = cache[fingerprint]
+            if fresh_cache is not None:
+                fresh_cache[fingerprint] = payload
+            _apply_cached(tables, payload)
+            continue
+        unit_tables: dict[str, TableMeta] = {}
+        unit_errors: list[str] = []
         try:
             table_id = normalize_table_id(raw_name, defaults)
         except InvalidTableId as exc:
@@ -324,7 +512,7 @@ def _parse_json(
                 continue
             for col in raw_columns:
                 if not isinstance(col, dict) or not col.get("name"):
-                    errors.append(
+                    unit_errors.append(
                         f"{path}: tables[{index}] has a column missing 'name'"
                     )
                     continue
@@ -335,7 +523,14 @@ def _parse_json(
                         comment=str(col.get("comment") or ""),
                     )
                 )
-        _merge_table(tables, table_id, description, columns)
+        errors.extend(unit_errors)
+        _merge_table(unit_tables, table_id, description, columns)
+        _apply_unit(tables, unit_tables)
+        if not unit_errors and fresh_cache is not None:
+            meta = next(iter(unit_tables.values()))
+            fresh_cache[fingerprint] = _encode_contributions(
+                [(meta.table_id, meta.description, meta.columns)]
+            )
 
 
 def _parse_csv(
@@ -344,6 +539,8 @@ def _parse_csv(
     defaults: ProjectDefaults,
     tables: dict[str, TableMeta],
     errors: list[str],
+    cache: dict[str, str] | None = None,
+    fresh_cache: dict[str, str] | None = None,
 ) -> None:
     reader = csv.DictReader(text.splitlines())
     fieldnames = reader.fieldnames or []
@@ -352,24 +549,52 @@ def _parse_csv(
             f"{path}: CSV header must contain {list(_CSV_COLUMNS)}, got {fieldnames}"
         )
         return
+    groups: dict[str, list[dict]] = {}
     for row in reader:
         raw_name = (row.get("table") or "").strip()
         column_name = (row.get("column") or "").strip()
         if not raw_name or not column_name:
             errors.append(f"{path}: CSV row missing table or column: {dict(row)!r}")
             continue
-        try:
-            table_id = normalize_table_id(raw_name, defaults)
-        except InvalidTableId as exc:
-            errors.append(f"{path}: invalid table name {raw_name!r}: {exc}")
-            continue
-        column = ColumnMeta(
-            name=column_name,
-            type=(row.get("type") or "").strip(),
-            comment=(row.get("comment") or "").strip(),
+        groups.setdefault(raw_name, []).append(dict(row))
+    for raw_name, rows in groups.items():
+        canonical = json.dumps(
+            rows, sort_keys=True, ensure_ascii=False, separators=(",", ":")
         )
-        description = (row.get("table_comment") or "").strip()
-        _merge_table(tables, table_id, description, [column])
+        fingerprint = _metadata_cache_fingerprint(
+            "csv", defaults, f"{raw_name}\n{canonical}"
+        )
+        if cache is not None and fingerprint in cache:
+            payload = cache[fingerprint]
+            if fresh_cache is not None:
+                fresh_cache[fingerprint] = payload
+            _apply_cached(tables, payload)
+            continue
+        unit_tables: dict[str, TableMeta] = {}
+        unit_errors: list[str] = []
+        for row in rows:
+            column_name = (row.get("column") or "").strip()
+            try:
+                table_id = normalize_table_id(raw_name, defaults)
+            except InvalidTableId as exc:
+                unit_errors.append(
+                    f"{path}: invalid table name {raw_name!r}: {exc}"
+                )
+                break
+            column = ColumnMeta(
+                name=column_name,
+                type=(row.get("type") or "").strip(),
+                comment=(row.get("comment") or "").strip(),
+            )
+            description = (row.get("table_comment") or "").strip()
+            _merge_table(unit_tables, table_id, description, [column])
+        errors.extend(unit_errors)
+        _apply_unit(tables, unit_tables)
+        if not unit_errors and fresh_cache is not None and unit_tables:
+            meta = next(iter(unit_tables.values()))
+            fresh_cache[fingerprint] = _encode_contributions(
+                [(meta.table_id, meta.description, meta.columns)]
+            )
 
 
 def _merge_table(
