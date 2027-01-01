@@ -45,7 +45,9 @@ CREATE TABLE IF NOT EXISTS metadata_cache(fingerprint TEXT PRIMARY KEY, payload_
 CREATE TABLE IF NOT EXISTS parse_progress(worker TEXT PRIMARY KEY, task_index INTEGER NOT NULL, total_tasks INTEGER NOT NULL,
   task_id TEXT NOT NULL, task_name TEXT NOT NULL, source_file TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks(task_id TEXT PRIMARY KEY, name TEXT NOT NULL, project TEXT, path TEXT, datasource TEXT,
-  language TEXT, sql TEXT, scheduled_inputs TEXT, scheduled_outputs TEXT, source_file TEXT, source_hash TEXT);
+  language TEXT, sql TEXT, scheduled_inputs TEXT, scheduled_outputs TEXT, source_file TEXT, source_hash TEXT,
+  description TEXT NOT NULL DEFAULT '', owner TEXT NOT NULL DEFAULT '', cron TEXT NOT NULL DEFAULT '',
+  script_id TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', self_task_id TEXT NOT NULL DEFAULT '', definition_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS task_slots(task_id TEXT NOT NULL, slot_type TEXT NOT NULL CHECK(slot_type IN ('input','output')),
   table_id TEXT NOT NULL, upstream_task_id TEXT, is_intermediate INTEGER NOT NULL DEFAULT 0, ordinal INTEGER NOT NULL,
   PRIMARY KEY(task_id, slot_type, table_id, ordinal));
@@ -88,6 +90,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS metrics_fts USING fts5(
 """
 
 _VIEWS_SQL = """
+DROP VIEW IF EXISTS v_tasks;
 CREATE VIEW IF NOT EXISTS v_task_slots AS
 SELECT s.task_id, s.slot_type, s.table_id, s.upstream_task_id, s.is_intermediate, s.ordinal,
        t.description AS table_description
@@ -137,7 +140,9 @@ FROM tables t;
 
 CREATE VIEW IF NOT EXISTS v_tasks AS
 SELECT tk.task_id, tk.name, tk.project, tk.path, tk.datasource, tk.language,
-       tk.scheduled_inputs, tk.scheduled_outputs, tk.source_file, tk.source_hash
+       tk.scheduled_inputs, tk.scheduled_outputs, tk.source_file, tk.source_hash,
+       tk.description, tk.owner, tk.cron, tk.script_id, tk.project_id,
+       tk.self_task_id, tk.definition_json
 FROM tasks tk;
 """
 
@@ -160,6 +165,29 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def _migrate_tasks_schema(conn: sqlite3.Connection) -> None:
+    """Add new task columns to snapshots created by older versions."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
+    ).fetchone()
+    if not exists:
+        return
+    columns = {info[1] for info in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    for name in (
+        "description",
+        "owner",
+        "cron",
+        "script_id",
+        "project_id",
+        "self_task_id",
+        "definition_json",
+    ):
+        if name not in columns:
+            conn.execute(
+                f"ALTER TABLE tasks ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"
+            )
 
 
 def _migrate_legacy_metrics_schema(conn: sqlite3.Connection) -> None:
@@ -187,6 +215,7 @@ def _migrate_legacy_metrics_schema(conn: sqlite3.Connection) -> None:
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     _migrate_legacy_metrics_schema(conn)
+    _migrate_tasks_schema(conn)
     conn.executescript(_SCHEMA_SQL)
     conn.executescript(_VIEWS_SQL)
     conn.execute(
@@ -234,8 +263,9 @@ def write_snapshot(
         conn.execute("DELETE FROM meta")
         conn.executemany(
             "INSERT INTO tasks(task_id, name, project, path, datasource, language, sql,"
-            " scheduled_inputs, scheduled_outputs, source_file, source_hash)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " scheduled_inputs, scheduled_outputs, source_file, source_hash,"
+            " description, owner, cron, script_id, project_id, self_task_id, definition_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     t.task_id,
@@ -249,6 +279,13 @@ def write_snapshot(
                     json.dumps(t.scheduled_outputs),
                     t.source_file,
                     t.source_hash,
+                    t.description,
+                    t.owner,
+                    t.cron,
+                    t.script_id,
+                    t.project_id,
+                    t.self_task_id,
+                    t.definition_json,
                 )
                 for t in tasks
             ],

@@ -452,15 +452,24 @@ def lineage_table(
 def _get_task(conn: sqlite3.Connection, task_id: str) -> dict:
     rows = _rows(
         conn,
-        "SELECT task_id, name, project, path, datasource, language, sql,"
-        " scheduled_inputs, scheduled_outputs, source_file, source_hash"
-        " FROM tasks WHERE task_id = ?",
+        "SELECT * FROM tasks WHERE task_id = ?",
         (task_id,),
     )
     if not rows:
         raise QueryError(f"task not found: {task_id}")
     row = rows[0]
-    return {k: row[k] for k in row.keys()}
+    task = {k: row[k] for k in row.keys()}
+    for name in (
+        "description",
+        "owner",
+        "cron",
+        "script_id",
+        "project_id",
+        "self_task_id",
+        "definition_json",
+    ):
+        task.setdefault(name, "")
+    return task
 
 
 def _slots(conn: sqlite3.Connection, task_id: str, slot_type: str) -> list[dict]:

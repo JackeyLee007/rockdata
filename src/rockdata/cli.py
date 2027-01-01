@@ -41,6 +41,11 @@ from rockdata.query import (
     task_deps,
 )
 from rockdata.search import search as run_search
+from rockdata.task_sync import (
+    SyncTaskError,
+    lightweight_update_tasks,
+    sync_task_definition,
+)
 from rockdata.semantic import pending_semantics
 
 _CONFLICT_FIELDS = (
@@ -622,6 +627,19 @@ def task_show(task_id: str, config_path: Path, as_json: bool) -> None:
         return
     t = result["task"]
     click.echo(f"task: {t['task_id']} ({t['name']})")
+    for label, key in (
+        ("description", "description"),
+        ("owner", "owner"),
+        ("cron", "cron"),
+        ("project_id", "project_id"),
+        ("self_task_id", "self_task_id"),
+        ("script_id", "script_id"),
+        ("path", "path"),
+        ("datasource", "datasource"),
+        ("language", "language"),
+    ):
+        if t.get(key):
+            click.echo(f"  {label}: {t[key]}")
     for label, key in (("inputs", "input_slots"), ("outputs", "output_slots")):
         slots = result[key]
         if slots:
@@ -689,6 +707,139 @@ def task_deps_cmd(
                 f"  [hop {e['hop']}] {e['from_task_id']} -> {e['to_task_id']}"
                 f" ({e['dep_type']})"
             )
+
+
+@task.command("sync")
+@click.argument("task_id")
+@click.option(
+    "--down",
+    type=int,
+    default=None,
+    help="Max downstream hops to sync recursively (default: all; 0 = only this task).",
+)
+@click.option(
+    "--max-tasks",
+    type=int,
+    default=None,
+    help="Maximum number of tasks to fetch (default: unlimited).",
+)
+@click.option(
+    "--workers",
+    type=int,
+    default=4,
+    show_default=True,
+    help="Concurrent DataWorks API workers.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Fetch definitions and print per-task diffs without writing or building.",
+)
+@click.option(
+    "--no-build",
+    is_flag=True,
+    help="Apply synced tasks to snapshot/report lightly without a full build.",
+)
+@click.option("--project-id", default=None, help="DataWorks project id override.")
+@click.option("--file-id", default=None, help="DataWorks file id override.")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def task_sync_cmd(
+    task_id: str,
+    down: int | None,
+    max_tasks: int | None,
+    workers: int,
+    dry_run: bool,
+    no_build: bool,
+    project_id: str | None,
+    file_id: str | None,
+    config_path: Path,
+    as_json: bool,
+) -> None:
+    """Sync one DataWorks task definition (and its downstream tasks)."""
+    config = load_config(config_path)
+    try:
+        result = sync_task_definition(
+            config,
+            task_id,
+            down=down,
+            max_tasks=max_tasks,
+            workers=workers,
+            project_id=project_id,
+            file_id=file_id,
+            dry_run=dry_run,
+        )
+    except SyncTaskError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if not dry_run and result["written"]:
+        if no_build:
+            try:
+                light = lightweight_update_tasks(
+                    config, result["written_task_ids"]
+                )
+            except SyncTaskError as exc:
+                raise click.ClickException(str(exc)) from exc
+            result["lightweight_updated"] = True
+            result["lightweight"] = light
+            result["report_updated"] = True
+        else:
+            build_result = build_project(config)
+            result["built"] = True
+            result["build"] = {
+                "tasks": build_result.tasks,
+                "tasks_parsed": build_result.tasks_parsed,
+                "tasks_reused": build_result.tasks_reused,
+                "tables": build_result.tables,
+                "columns": build_result.columns,
+                "warnings": build_result.warnings,
+            }
+
+    if as_json:
+        _print_json(result)
+        return
+
+    prefix = "[dry-run] " if dry_run else ""
+    for entry in result["tasks"]:
+        changes = entry["changes"]
+        fields = ",".join(changes.get("fields_changed") or []) or "-"
+        tags = []
+        if changes.get("sql_changed"):
+            tags.append("sql")
+        if changes.get("scheduled_inputs_changed"):
+            tags.append("inputs")
+        if changes.get("scheduled_outputs_changed"):
+            tags.append("outputs")
+        if fields != "-":
+            tags.append("fields=" + fields)
+        click.echo(
+            f"{prefix}{entry['task_id']} {entry['name']} [{entry['status']}]"
+            f" {' '.join(tags) if tags else 'no field changes'}"
+        )
+    click.echo(
+        f"tasks fetched={result['fetched']} written={result['written']}"
+        f" new={len(result['new_task_ids'])}"
+        f" unknown={len(result['unknown_task_ids'])}"
+        f" warnings={len(result['warnings'])}"
+    )
+    for warning in result["warnings"]:
+        click.echo(f"warning: {warning}", err=True)
+    if result.get("built"):
+        click.echo("incremental build complete; refresh report.html to view changes")
+    elif result.get("lightweight_updated"):
+        click.echo(
+            "updated snapshot tasks/lineage and report; run 'rockdata build'"
+            " to refresh MDL, conflicts and search index"
+        )
+    elif not dry_run and not result["written"]:
+        click.echo("no task changes; build skipped")
 
 
 @main.group()

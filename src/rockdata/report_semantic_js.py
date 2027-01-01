@@ -16,6 +16,7 @@ SEMANTIC_JS = r"""
   var SEM_PENDING_DRAFT = null;
   var SEM_DIALOG_FILES = [];
   var SEM_SYNC_TABLE = null;
+  var SEM_SYNC_TASK = null;
   var SEM_MESSAGE = "";
 
   function semClone(value) {
@@ -1445,6 +1446,15 @@ SEMANTIC_JS = r"""
       if (syncTable) { semShowSyncMetadataDialog(syncTable); }
       return;
     }
+    var taskSyncButton = target.closest(".sync-task-btn");
+    if (taskSyncButton) {
+      var syncTaskId = taskSyncButton.getAttribute("data-sync-task");
+      var syncTask = (DATA.tasks || []).filter(function (t) {
+        return t.task_id === syncTaskId;
+      })[0];
+      if (syncTask) { semShowSyncTaskDialog(syncTask); }
+      return;
+    }
     var btn = target.closest("[data-sem-action]");
     if (!btn) { return; }
     var action = btn.getAttribute("data-sem-action");
@@ -1611,6 +1621,7 @@ SEMANTIC_JS = r"""
   }
   function semShowSyncMetadataDialog(table) {
     SEM_SYNC_TABLE = table;
+    SEM_SYNC_TASK = null;
     var dialog = document.getElementById("semantic-dialog");
     dialog.innerHTML = "<div class='panel'><h3>同步元数据</h3>" +
       "<p class='sem-dialog-hint'>使用本机已配置的 aliyun CLI 从数据地图拉取当前表元数据。" +
@@ -1619,6 +1630,34 @@ SEMANTIC_JS = r"""
       "<div class='sem-form-actions'>" +
       "<button type='button' class='sem-btn sem-btn-primary' data-dialog-action='sync-copy'>复制命令</button>" +
       "<button type='button' class='sem-btn' data-dialog-action='sync-download'>下载 .sh</button>" +
+      "<button type='button' class='sem-btn' data-dialog-action='close'>关闭</button>" +
+      "</div></div>";
+    dialog.classList.add("open");
+  }
+  function semTaskSyncCommand(task) {
+    return "rockdata task sync " + semShellQuote(task.task_id);
+  }
+  function semTaskSyncScript(task) {
+    var cmd = semTaskSyncCommand(task);
+    var configPath = DATA && DATA.config_path ? String(DATA.config_path) : "";
+    if (configPath) { cmd += " --config " + semShellQuote(configPath); }
+    return "#!/usr/bin/env bash\nset -euo pipefail\nexec " + cmd + "\n";
+  }
+  function semTaskSyncScriptName(task) {
+    return "sync-task-" + String(task.task_id).replace(/[^A-Za-z0-9._-]/g, "_") + ".sh";
+  }
+  function semShowSyncTaskDialog(task) {
+    SEM_SYNC_TASK = task;
+    SEM_SYNC_TABLE = null;
+    var dialog = document.getElementById("semantic-dialog");
+    dialog.innerHTML = "<div class='panel'><h3>同步任务</h3>" +
+      "<p class='sem-dialog-hint'>使用本机已配置的 aliyun CLI 从 DataWorks 拉取当前任务完整定义，" +
+      "并递推同步下游任务（可自行追加 --down N / --no-build 参数）。" +
+      "复制或下载命令后在项目终端运行，完成后刷新本页查看结果。</p>" +
+      "<pre class='sem-cmd'>" + esc(semTaskSyncCommand(task)) + "</pre>" +
+      "<div class='sem-form-actions'>" +
+      "<button type='button' class='sem-btn sem-btn-primary' data-dialog-action='task-sync-copy'>复制命令</button>" +
+      "<button type='button' class='sem-btn' data-dialog-action='task-sync-download'>下载 .sh</button>" +
       "<button type='button' class='sem-btn' data-dialog-action='close'>关闭</button>" +
       "</div></div>";
     dialog.classList.add("open");
@@ -1672,6 +1711,23 @@ SEMANTIC_JS = r"""
         semDownloadFile(
           semSyncScriptName(SEM_SYNC_TABLE),
           semSyncScript(SEM_SYNC_TABLE),
+          "text/x-shellscript;charset=utf-8"
+        );
+        return;
+      }
+      if (action === "task-sync-copy") {
+        if (!SEM_SYNC_TASK) { return; }
+        semCopyText(semTaskSyncCommand(SEM_SYNC_TASK), "已复制同步任务命令到剪贴板").catch(function (err) {
+          SEM_MESSAGE = err.message;
+          syncSemanticChrome();
+        });
+        return;
+      }
+      if (action === "task-sync-download") {
+        if (!SEM_SYNC_TASK) { return; }
+        semDownloadFile(
+          semTaskSyncScriptName(SEM_SYNC_TASK),
+          semTaskSyncScript(SEM_SYNC_TASK),
           "text/x-shellscript;charset=utf-8"
         );
         return;

@@ -28,6 +28,13 @@ class TaskRecord:
     scheduled_outputs: list[str] = field(default_factory=list)
     source_file: str = ""
     source_hash: str = ""
+    description: str = ""
+    owner: str = ""
+    cron: str = ""
+    script_id: str = ""
+    project_id: str = ""
+    self_task_id: str = ""
+    definition_json: str = ""
 
 
 @dataclass

@@ -65,6 +65,10 @@ from rockdata.models import (
     UnparsedRow,
 )
 from rockdata.report import write_reports
+from rockdata.task_sync import (
+    load_synced_task_records,
+    merge_synced_tasks,
+)
 from rockdata.search import build_search_docs
 from rockdata.semantic import DESCRIBED_SOURCES, apply_semantic_overlay
 from rockdata.sqlparser import parse_task_sql, parsed_from_json, parsed_to_json
@@ -238,7 +242,17 @@ def build(
         errors=schedule_errors,
     )
     logger.info("tasks discovered count=%d", len(tasks))
-    warnings = [*metadata.errors, *schedule_errors]
+    synced_task_records, task_sync_warnings = load_synced_task_records(
+        config.output_dir
+    )
+    if synced_task_records:
+        tasks = merge_synced_tasks(tasks, synced_task_records)
+        logger.info(
+            "synced tasks merged count=%d total_tasks=%d",
+            len(synced_task_records),
+            len(tasks),
+        )
+    warnings = [*metadata.errors, *schedule_errors, *task_sync_warnings]
     for warning in warnings:
         logger.warning("build warning: %s", warning)
     table_schemas = {

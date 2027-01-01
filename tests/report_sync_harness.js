@@ -149,6 +149,56 @@ function makeContext() {
 
 (async function main() {
   const ctx = makeContext();
+  if (mode === "task") {
+    ctx.clickTab("task");
+    ctx.focusViaSearch(query);
+    const taskDetail = ctx.el("detail-body").innerHTML;
+    assert(taskDetail.indexOf("sync-task-btn") >= 0, "task detail renders sync task button");
+    assert(taskDetail.indexOf("同步任务") >= 0, "task detail shows sync task label");
+    assert(taskDetail.indexOf("api desc") >= 0 || taskDetail.indexOf("local desc") >= 0,
+      "task detail shows description field");
+    const taskButtonTarget = {
+      getAttribute(k) { return k === "data-sync-task" ? tableId : null; },
+      closest(sel) { return sel === ".sync-task-btn" ? this : null; }
+    };
+    (ctx.el("detail").listeners.click || []).forEach(function (fn) {
+      fn({ target: taskButtonTarget });
+    });
+    const taskDialog = ctx.el("semantic-dialog");
+    assert(taskDialog.classList.contains("open"), "task sync dialog opens");
+    assert(taskDialog.innerHTML.indexOf("同步任务") >= 0, "task dialog title rendered");
+    assert(taskDialog.innerHTML.indexOf("rockdata task sync") >= 0,
+      "task dialog shows sync command");
+    assert(taskDialog.innerHTML.indexOf(tableId) >= 0, "task dialog contains task id");
+    const taskCopyTarget = {
+      closest(sel) { return sel === "[data-dialog-action]" ? this : null; },
+      getAttribute(k) { return k === "data-dialog-action" ? "task-sync-copy" : null; }
+    };
+    (taskDialog.listeners.click || []).forEach(function (fn) {
+      fn({ target: taskCopyTarget });
+    });
+    await Promise.resolve();
+    const expectedTaskCmd = "rockdata task sync '" + tableId + "'";
+    assert(copied === expectedTaskCmd,
+      "task copy writes exact command, got: " + JSON.stringify(copied));
+    const taskDownloadTarget = {
+      closest(sel) { return sel === "[data-dialog-action]" ? this : null; },
+      getAttribute(k) { return k === "data-dialog-action" ? "task-sync-download" : null; }
+    };
+    (taskDialog.listeners.click || []).forEach(function (fn) {
+      fn({ target: taskDownloadTarget });
+    });
+    assert(downloaded && downloaded.name === "sync-task-" + tableId + ".sh",
+      "task download filename, got: " + JSON.stringify(downloaded && downloaded.name));
+    const taskScript = downloaded.blob.text;
+    assert(taskScript.indexOf(expectedTaskCmd) >= 0, "task script runs sync command");
+    if (configPath) {
+      assert(taskScript.indexOf("--config '" + configPath + "'") >= 0,
+        "task script embeds config path, got: " + taskScript);
+    }
+    console.log("TASK SYNC REPORT OK");
+    return;
+  }
   ctx.clickTab("lineage");
   ctx.focusViaSearch(query);
   const detailHtml = ctx.el("detail-body").innerHTML;

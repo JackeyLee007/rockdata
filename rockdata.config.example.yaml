@@ -7,6 +7,7 @@ project:
   default_datasource: spark_catalog   # 表标识省略 datasource 时补齐
   default_catalog: spark_catalog      # 表标识省略 catalog 时补齐
   default_schema: default             # 表标识省略 schema 时补齐
+  dataworks_project_id: 206597        # task sync 调 DataWorks API 的默认工作空间 ID
 
 sources:
   # DataWorks 导出目录（all-dw-tasks 风格：.schedule.json + .sql 等）

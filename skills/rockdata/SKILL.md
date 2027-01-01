@@ -48,7 +48,8 @@ description: >-
 | 字段含义、标准字段与冲突 | `rockdata field show <表.字段> --json`（描述、来源、是否 canonical、冲突列表） |
 | 字段级血缘（来源+加工口径） | `rockdata lineage field <表.字段> --up 3 --down 0 --json`（上游边含 `expression` 与 `expr_description`）；查下游改 `--down 3 --up 0` |
 | 表级血缘 | `rockdata lineage table <表> --up 1 --down 1 --json` |
-| 任务来源表/产出表 | `rockdata task show <task_id> --json`（input_slots / output_slots，含上游任务与中间表标记） |
+| 任务来源表/产出表 | `rockdata task show <task_id> --json`（input_slots / output_slots，含上游任务与中间表标记，以及 description/owner/cron/script_id/project_id 等同步展示字段） |
+| 同步任务定义 | `rockdata task sync <id> [--down N] [--max-tasks N] [--workers N] [--dry-run] [--no-build] [--project-id ID] [--file-id ID] --json`（id 以 2 开头视为发布后的周期任务 self id，调 `get-task --id`；其余（含 5 开头 node id）调 `get-node --id`；project id 默认取配置 `project.dataworks_project_id`（默认 206597）；默认增量 build，`--no-build` 轻量更新任务/依赖/血缘与报告，`--dry-run` 只预览差异） |
 | 任务依赖遍历 | `rockdata task deps <task_id> --up 2 --down 2 --json`（`--direction up|down|both`，边含调度/数据依赖类型） |
 | 指标导入与检索 | `rockdata metric import --json`（读 `sources.metrics_files` + overlay，整表重建并刷新报告）；`rockdata metric search "<关键词>" --json`（FTS5 + 短词 LIKE，按指标编码聚合）；`rockdata metric show <指标编码> --json`（全部展开行 + 真实表/模型/字段解析）；`rockdata metric list [--l1] [--l2] [--type] [--source-table] [--limit] [--offset] --json`（展开行） |
 | 表模型 MDL 字段语义 | `rockdata mdl show <表\|model> --json`（effective MDL 的字段类型/描述/主键 + 相关 relationships；表无模型时回退 snapshot 列） |
@@ -67,6 +68,7 @@ description: >-
 - **字段级血缘与加工逻辑**：`rockdata lineage field <表.字段> --up 3 --down 0 --json`，
   每条上游边有 `expression`（如 `SUM(amt)`）和 `expr_description`（加工说明，若已补），
   以及产出该转换的任务。回答"这个指标怎么算出来的"沿 upstream 递归拼出口径链。
+- **任务同步**：任务定义默认来自 DataWorks 导出目录；可用 `rockdata task sync <task_id> --json` 从 DataWorks 拉取完整定义（SQL/名称/描述/owner/cron/依赖等，写入 `out_dir/synced-tasks/`，build 合并覆盖本地）。任务既可用 node id（schedule.json 的 id，走 get-node）也可用发布后的周期任务 self id（以 2 开头，走 get-task，并从任务输出中解析出 node id）；不调用 list-nodes、不使用本地 ID 映射；会按本地依赖图递推同步下游任务，未知节点 ID 自动拉取加入；`--no-build` 只更新受影响任务的血缘/槽位/依赖与报告，MDL/conflicts/search 索引需后续 `rockdata build`。
 - **任务来源/产出**：`rockdata task show <task_id> --json` 的 `input_slots` /
   `output_slots` 即输入/输出表（含 `upstream_task_id`）；`is_intermediate` 标记中间表
   （中间表不占槽位）。依赖遍历用 `rockdata task deps`。

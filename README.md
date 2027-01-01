@@ -31,6 +31,7 @@ project:
   default_datasource: spark_catalog
   default_catalog: spark_catalog
   default_schema: default
+  dataworks_project_id: 206597          # task sync 调 DataWorks API 的默认工作空间 ID
 
 sources:
   dataworks_dirs: [./all-dw-tasks]      # DataWorks 导出目录（.schedule.json 等）
@@ -93,7 +94,8 @@ DDL 元数据按语句拆分解析（兼容缺分号、字符串/注释内分号
 | `rockdata field show TABLE.COLUMN` | 字段详情：描述、来源、canonical、冲突 |
 | `rockdata lineage table TABLE [--up N] [--down N]` | 表级血缘 |
 | `rockdata lineage field TABLE.COLUMN [--up N] [--down N]` | 字段级血缘（表达式 + 口径说明） |
-| `rockdata task show TASK_ID` | 任务输入/输出槽位与依赖 |
+| `rockdata task show TASK_ID` | 任务输入/输出槽位、依赖与同步展示字段（description/owner/cron/script_id/project_id） |
+| `rockdata task sync TASK_ID [--down N] [--max-tasks N] [--workers N] [--dry-run] [--no-build] [--project-id ID] [--file-id ID]` | 通过 aliyun CLI 从 DataWorks 拉取任务完整定义并递推同步下游任务（默认增量 build） |
 | `rockdata task deps TASK_ID [--up N] [--down N] [--direction both\|up\|down]` | 任务依赖遍历 |
 | `rockdata metric import [FILES...]` | 解析指标 CSV + `mdl/overlay/metrics.yaml`，整表重建 metrics/metrics_fts 并刷新报告 |
 | `rockdata metric search QUERY [--limit N]` | 模糊检索指标（编码/名称/定义/计算逻辑/来源表字段，按编码聚合） |
@@ -124,6 +126,7 @@ rockdata-out/
 ├── report.html              # 自包含 HTML 报告（任务图 / 血缘图 / 指标 / 报告；打开即见预计算稳定布局）
 ├── report.md                # Markdown 报告
 ├── synced-metadata/         # 从数据地图同步的每表元数据 JSON（build 自动加载）
+├── synced-tasks/            # 从 DataWorks 同步的每任务完整定义 JSON（build 自动合并）
 ├── logs/rockdata.log        # 运行日志（时间/级别/类或模块/方法/文件名行号）
 └── exports/                 # Neo4j Cypher / JSON 图导出
 ```
@@ -141,6 +144,26 @@ rockdata-out/
   草稿存 localStorage，导出/复制 `metrics.yaml` 放到 overlay 目录后执行 `rockdata metric import`。
 - CLI：`rockdata metric search/show/list`；`rockdata mdl show <表|模型>` 读取 effective MDL
   字段语义（类型/描述/主键/relationships），供 Agent 结合指标口径拼装 SQL（见 `skills/rockdata/SKILL.md`）。
+
+## 同步 DataWorks 任务定义
+
+```bash
+rockdata task sync <task_id> [--down N] [--max-tasks N] [--workers N] [--dry-run] [--no-build] [--project-id ID] [--file-id ID] [--json]
+```
+
+- 按 ID 前缀选择接口：以 `2` 开头视为发布后的周期任务 self id，调用 `aliyun dataworks-public get-task --id <id>`（从 `Outputs.TaskOutputs[].Output` 中的数字节点 ID 解析 node id）；其余（含 `5` 开头的 schedule.json node id）调用 `aliyun dataworks-public get-node --id <id>`。不调用 list-nodes、不使用本地 ID 映射。project id 默认取配置 `project.dataworks_project_id`（默认 `206597`）。通过本机 aliyun CLI 调用
+  `dataworks-public get-node` 拉取 FlowSpec 完整定义（SQL/名称/描述/owner/cron/依赖/输入输出等），
+  缺少 SQL/关键字段时再用 `get-file` 补充；根任务不在本地时用 `--project-id` 指定。
+- 按同步前本地快照 `task_deps` 递推同步全部下游任务（`--down N` 限制跳数，默认不限，0 仅当前任务；
+  `--max-tasks N` 限制总数；`--workers` 默认 4 并发）。完整定义中引用的未知节点 ID 会自动拉取加入。
+- 结果按任务写入 `rockdata-out/synced-tasks/<task_id>.json`；`rockdata build` 在 discover_tasks
+  之后按 task_id 合并覆盖本地任务（非空字段覆盖、缺失字段回退本地；新任务追加），快照 tasks 表与
+  `v_tasks` 视图新增 `description/owner/cron/script_id/project_id/self_task_id/definition_json` 字段。
+- 默认写文件后执行增量 build（仅变化任务重新解析）；`--no-build` 对本次同步任务做轻量更新：
+  只重解析受影响任务并更新 tasks/slots/deps/lineage/tables+columns 与 report.html/report.md，
+  MDL/conflicts/search_index 需完整 `rockdata build` 才刷新；`--dry-run` 拉取全部范围并逐任务预览差异，
+  不写文件不改库不 build。
+- `report.html` 任务节点详情展示同步字段并提供「同步任务」按钮（弹窗复制/下载 `.sh` 命令）。
 
 ## 从数据地图同步表元数据（DLF）
 

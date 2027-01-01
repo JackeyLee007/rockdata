@@ -134,12 +134,37 @@ def _gather(db_path: Path) -> dict:
     """Read every graph table plus derived stats from the snapshot."""
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
+        task_columns = {
+            row["name"] for row in _rows(conn, "PRAGMA table_info(tasks)")
+        }
+        extra_task_columns = [
+            name
+            for name in (
+                "description",
+                "owner",
+                "cron",
+                "script_id",
+                "project_id",
+                "self_task_id",
+            )
+            if name in task_columns
+        ]
         tasks = _rows(
             conn,
             "SELECT task_id, name, project, path, datasource, language, sql"
-            " FROM tasks ORDER BY task_id",
+            + "".join(", " + name for name in extra_task_columns)
+            + " FROM tasks ORDER BY task_id",
         )
         for task in tasks:
+            for name in (
+                "description",
+                "owner",
+                "cron",
+                "script_id",
+                "project_id",
+                "self_task_id",
+            ):
+                task.setdefault(name, "")
             sql_text = task["sql"] or ""
             if len(sql_text) > _MAX_SQL_EMBED:
                 task["sql"] = sql_text[:_MAX_SQL_EMBED] + "\n-- ...已截断"
@@ -617,9 +642,9 @@ header h1 { font-size: 16px; margin: 0 0 8px 0; font-weight: 600; }
 #detail .focus-btn { margin: 2px 0 8px 0; padding: 5px 10px; border: 1px solid #1d4ed8;
                      background: #eff6ff; color: #1d4ed8; border-radius: 6px; font-size: 12px;
                      cursor: pointer; }
-#detail .sync-meta-btn { margin: 2px 0 8px 6px; padding: 5px 10px; border: 1px solid #1d4ed8;
-                         background: #eff6ff; color: #1d4ed8; border-radius: 6px; font-size: 12px;
-                         cursor: pointer; }
+#detail .sync-meta-btn, #detail .sync-task-btn { margin: 2px 0 8px 6px; padding: 5px 10px;
+  border: 1px solid #1d4ed8; background: #eff6ff; color: #1d4ed8; border-radius: 6px;
+  font-size: 12px; cursor: pointer; }
 #semantic-dialog .sem-cmd { background: #0f172a; color: #e2e8f0; padding: 8px;
                             border-radius: 6px; font-size: 12px; white-space: pre-wrap;
                             word-break: break-all; }
@@ -1605,6 +1630,12 @@ window.ROCKDATA = __DATA_JSON__;
     });
     var h = kv("task_id", t.task_id) + kv("项目", t.project) + kv("路径", t.path) +
       kv("数据源", t.datasource) + kv("语言", t.language) +
+      (t.description ? kv("描述", t.description) : "") +
+      (t.owner ? kv("责任人", t.owner) : "") +
+      (t.cron ? kv("调度 cron", t.cron) : "") +
+      (t.project_id ? kv("工作空间ID", t.project_id) : "") +
+      (t.script_id ? kv("脚本ID", t.script_id) : "") +
+      (t.self_task_id ? kv("任务ID(周期任务)", t.self_task_id) : "") +
       kv("上游任务", ups.join("、") || "无") + kv("下游任务", downs.join("、") || "无") +
       kv("输入表", ins.join("、") || "无") + kv("输出表", outs.join("、") || "无");
     if (t.sql) { h += "<h4>SQL</h4><pre>" + esc(t.sql) + "</pre>"; }
@@ -1709,6 +1740,10 @@ window.ROCKDATA = __DATA_JSON__;
     if (node.kind === "table" && node.ref && node.ref.datasource === "dlf") {
       h += "<button class='sync-meta-btn' type='button' data-sync-table='" +
         esc(node.ref.table_id) + "'>同步元数据</button>";
+    }
+    if (node.kind === "task" && node.ref) {
+      h += "<button class='sync-task-btn' type='button' data-sync-task='" +
+        esc(node.ref.task_id) + "'>同步任务</button>";
     }
     if (node.kind === "task") { h += detailTask(node.ref); }
     else if (node.kind === "table") { h += detailTable(node.ref); }

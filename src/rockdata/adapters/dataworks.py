@@ -143,6 +143,14 @@ def _parse_schedule(
             task_id,
         ),
     )
+    node_metadata = node.get("metadata") or {}
+    project_meta = node_metadata.get("project") if isinstance(node_metadata, dict) else None
+    project_id = ""
+    if isinstance(node_metadata, dict):
+        project_id = str(node_metadata.get("projectId") or "")
+    if not project_id and isinstance(project_meta, dict):
+        project_id = str(project_meta.get("projectId") or "")
+    trigger = node.get("trigger") or {}
     return TaskRecord(
         task_id=task_id,
         name=str(node.get("name") or ""),
@@ -155,6 +163,12 @@ def _parse_schedule(
         scheduled_outputs=_node_outputs(node.get("outputs")),
         source_file=str(path),
         source_hash=hashlib.sha256((text + "\n" + sql).encode("utf-8")).hexdigest(),
+        description=str(node.get("description") or ""),
+        owner=str(node.get("owner") or ""),
+        cron=str(trigger.get("cron") or "") if isinstance(trigger, dict) else "",
+        script_id=str(script.get("id") or ""),
+        project_id=project_id,
+        definition_json="",
     )
 
 

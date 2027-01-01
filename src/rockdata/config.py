@@ -40,6 +40,7 @@ class Config:
     output_dir: Path = Path("rockdata-out")
     sql_dialect: str = "spark"
     wren_data_source: str = "spark"
+    dataworks_project_id: str = "206597"
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     config_path: Path | None = None
 
@@ -79,6 +80,12 @@ def load_config(path: Path) -> Config:
         output_dir=_resolve(str(raw.get("output_dir", "rockdata-out"))),
         sql_dialect=str(raw.get("sql_dialect", "spark")),
         wren_data_source=str(raw.get("wren_data_source", "spark")),
+        dataworks_project_id=str(
+            project.get(
+                "dataworks_project_id",
+                raw.get("dataworks_project_id", "206597"),
+            )
+        ),
         logging=LoggingConfig(
             level=str(logging_raw.get("level", "INFO")).upper(),
             file=str(logging_raw.get("file", "logs/rockdata.log")),
