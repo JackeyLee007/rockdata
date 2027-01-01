@@ -1,14 +1,16 @@
 """SQLite graph store: schema, views, snapshot writes and the parse cache.
 
-The database keeps three logically separated stores:
+The database keeps four logically separated stores:
 
 * the **task graph** (``tasks``, ``task_slots``, ``task_deps``),
 * the **lineage graph** (``tables``, ``columns``, ``table_lineage``,
   ``column_lineage``, ``conflicts``, ``unparsed_sql``) plus the FTS5
   ``search_index``,
-* the **incremental parse cache** (``source_cache``) and per-thread parse
-  checkpoints (``parse_progress``), which survive ``write_snapshot`` so an
-  interrupted or unchanged build can resume.
+* the **metric knowledge base** (``metrics`` + ``metrics_fts``), written by
+  ``rockdata metric import`` and preserved across ``write_snapshot``,
+* the **incremental parse cache** (``source_cache``, ``metadata_cache``) and
+  per-thread parse checkpoints (``parse_progress``), which survive
+  ``write_snapshot`` so an interrupted or unchanged build can resume.
 
 ``meta`` stores key/value metadata such as the schema version.
 """
@@ -68,6 +70,21 @@ CREATE TABLE IF NOT EXISTS conflicts(id INTEGER PRIMARY KEY AUTOINCREMENT, kind 
   summary TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '', canonical_field TEXT);
 CREATE TABLE IF NOT EXISTS unparsed_sql(task_id TEXT PRIMARY KEY, source_file TEXT NOT NULL, reason TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(kind UNINDEXED, key UNINDEXED, name, body, tokenize='trigram');
+CREATE TABLE IF NOT EXISTS metrics(id INTEGER PRIMARY KEY AUTOINCREMENT,
+  metric_code TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', suggested_name TEXT NOT NULL DEFAULT '',
+  base_metric TEXT NOT NULL DEFAULT '', definition TEXT NOT NULL DEFAULT '', calculation TEXT NOT NULL DEFAULT '',
+  metric_type TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL DEFAULT '', precision TEXT NOT NULL DEFAULT '',
+  fetch_logic TEXT NOT NULL DEFAULT '', l1 TEXT NOT NULL DEFAULT '', l2 TEXT NOT NULL DEFAULT '',
+  level TEXT NOT NULL DEFAULT '', update_frequency TEXT NOT NULL DEFAULT '', five_dim TEXT NOT NULL DEFAULT '',
+  source_dbs TEXT NOT NULL DEFAULT '[]', source_table TEXT NOT NULL DEFAULT '', source_field TEXT NOT NULL DEFAULT '',
+  source_table_key TEXT NOT NULL DEFAULT '', source_field_key TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT 'csv', baseline_json TEXT NOT NULL DEFAULT '{}', raw_json TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS idx_metrics_code ON metrics(metric_code);
+CREATE INDEX IF NOT EXISTS idx_metrics_table ON metrics(source_table_key);
+CREATE VIRTUAL TABLE IF NOT EXISTS metrics_fts USING fts5(
+  metric_code UNINDEXED, code, name, suggested_name, base_metric, definition,
+  calculation, fetch_logic, source_dbs, source_tables, source_fields, l1, l2,
+  tokenize='trigram');
 """
 
 _VIEWS_SQL = """
@@ -145,7 +162,31 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _migrate_legacy_metrics_schema(conn: sqlite3.Connection) -> None:
+    """Drop the incompatible legacy metric tables from the removed branch.
+
+    An earlier experimental implementation stored a per-metric ``metrics``
+    table with a ``code`` primary key plus a ``v_metrics`` view.  The current
+    schema uses ``metric_code`` and expanded rows; when the legacy layout is
+    detected it is dropped so the new schema can be created cleanly.
+    """
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='metrics'"
+    ).fetchone()
+    if row is None:
+        return
+    columns = {
+        info[1] for info in conn.execute("PRAGMA table_info(metrics)").fetchall()
+    }
+    if "metric_code" in columns:
+        return
+    conn.execute("DROP VIEW IF EXISTS v_metrics")
+    conn.execute("DROP TABLE IF EXISTS metrics_fts")
+    conn.execute("DROP TABLE IF EXISTS metrics")
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
+    _migrate_legacy_metrics_schema(conn)
     conn.executescript(_SCHEMA_SQL)
     conn.executescript(_VIEWS_SQL)
     conn.execute(

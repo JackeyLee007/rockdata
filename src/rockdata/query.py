@@ -667,6 +667,146 @@ def mdl_joins(
     return {"models": [model_a, model_b], "relationships": relationships}
 
 
+def mdl_show(
+    out_dir: Path, ref: str, defaults: ProjectDefaults
+) -> dict:
+    """Show one effective Wren MDL model with its columns and relationships.
+
+    ``ref`` may be a table reference (4-part or abbreviated) or an MDL model
+    name (``schema__table``).  When a table reference has no effective model
+    (no typed column metadata), the snapshot table columns are returned as a
+    fallback with ``model_exists=False``.
+    """
+    out_dir = Path(out_dir)
+    effective = out_dir / "mdl" / "effective"
+    models_dir = effective / "models"
+    raw_ref = (ref or "").strip()
+    if not raw_ref:
+        raise QueryError("table or model reference is required")
+    model_name_value: str | None = None
+    table_id_str = ""
+    fallback_columns: list[dict] | None = None
+    table_model_name = ""
+
+    if "." in raw_ref:
+        table_id = _norm_table(raw_ref, defaults)
+        table_id_str = str(table_id)
+        candidate = model_name(table_id)
+        table_model_name = candidate
+        if (models_dir / candidate / "metadata.yml").is_file():
+            model_name_value = candidate
+        else:
+            try:
+                table = show_table(out_dir, raw_ref, defaults)
+            except QueryError:
+                raise QueryError(
+                    f"table has no Wren model and is not in the snapshot: {table_id}"
+                ) from None
+            fallback_columns = [
+                {
+                    "name": col["column_name"],
+                    "type": col["data_type"],
+                    "description": col["description"],
+                    "description_source": col["description_source"],
+                    "is_primary_key": False,
+                    "is_calculated": False,
+                    "not_null": False,
+                }
+                for col in table["columns"]
+            ]
+    else:
+        candidate_dir = models_dir / raw_ref
+        if candidate_dir.is_dir() and (candidate_dir / "metadata.yml").is_file():
+            model_name_value = raw_ref
+        else:
+            matches = [
+                p.name
+                for p in sorted(models_dir.glob("*/metadata.yml"))
+                if p.parent.name.lower() == raw_ref.lower()
+            ] if models_dir.is_dir() else []
+            if matches:
+                model_name_value = matches[0]
+            else:
+                raise QueryError(f"MDL model not found: {raw_ref}")
+
+    if model_name_value is None:
+        assert fallback_columns is not None
+        return {
+            "model_name": table_model_name,
+            "table_id": table_id_str,
+            "model_exists": False,
+            "properties": {},
+            "table_reference": {},
+            "columns": fallback_columns,
+            "primary_key": [],
+            "relationships": [],
+            "note": "no effective MDL model (fallback to snapshot table metadata)",
+        }
+
+    metadata_path = models_dir / model_name_value / "metadata.yml"
+    try:
+        metadata = yaml.safe_load(metadata_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise QueryError(f"{metadata_path}: invalid model metadata: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise QueryError(f"{metadata_path}: model metadata must be a mapping")
+    properties = metadata.get("properties") or {}
+    if not table_id_str:
+        table_id_str = str(properties.get("rockdata_table_id") or "")
+    columns: list[dict] = []
+    primary_key: list[str] = []
+    for column in metadata.get("columns") or []:
+        if not isinstance(column, dict):
+            continue
+        col_props = column.get("properties") or {}
+        name = str(column.get("name") or "")
+        is_pk = bool(column.get("is_primary_key"))
+        if is_pk:
+            primary_key.append(name)
+        columns.append(
+            {
+                "name": name,
+                "type": str(column.get("type") or ""),
+                "description": str(col_props.get("description") or ""),
+                "is_primary_key": is_pk,
+                "is_calculated": bool(column.get("is_calculated")),
+                "not_null": bool(column.get("not_null")),
+            }
+        )
+    relationships: list[dict] = []
+    rel_path = effective / "relationships.yml"
+    if rel_path.is_file():
+        try:
+            rel_payload = yaml.safe_load(rel_path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            raise QueryError(f"{rel_path}: invalid YAML: {exc}") from exc
+        for entry in rel_payload.get("relationships") or []:
+            if not isinstance(entry, dict):
+                continue
+            models = entry.get("models")
+            if not isinstance(models, list) or model_name_value not in models:
+                continue
+            relationships.append(
+                {
+                    "name": entry.get("name"),
+                    "models": list(models),
+                    "join_type": entry.get("join_type"),
+                    "condition": entry.get("condition"),
+                }
+            )
+    relationships.sort(key=lambda item: str(item["name"] or ""))
+    return {
+        "model_name": model_name_value,
+        "table_id": table_id_str,
+        "model_exists": True,
+        "properties": properties,
+        "table_reference": metadata.get("table_reference") or {},
+        "columns": columns,
+        "primary_key": primary_key,
+        "relationships": relationships,
+    }
+
+
 # ---------------------------------------------------------------------------
 # read-only SQL escape hatch
 # ---------------------------------------------------------------------------

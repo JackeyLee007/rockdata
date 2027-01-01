@@ -35,6 +35,7 @@ class Config:
     defaults: ProjectDefaults
     dataworks_dirs: list[Path]
     metadata_files: list[Path]
+    metrics_files: list[Path] = field(default_factory=list)
     skip_path_parts: list[str] = field(default_factory=lambda: ["作废流程"])
     output_dir: Path = Path("rockdata-out")
     sql_dialect: str = "spark"
@@ -73,6 +74,7 @@ def load_config(path: Path) -> Config:
         defaults=defaults,
         dataworks_dirs=[_resolve(e) for e in sources.get("dataworks_dirs", [])],
         metadata_files=[_resolve(e) for e in sources.get("metadata_files", [])],
+        metrics_files=[_resolve(e) for e in sources.get("metrics_files", [])],
         skip_path_parts=list(sources.get("skip_path_parts", ["作废流程"])),
         output_dir=_resolve(str(raw.get("output_dir", "rockdata-out"))),
         sql_dialect=str(raw.get("sql_dialect", "spark")),

@@ -3,9 +3,9 @@ name: rockdata
 description: >-
   本地数仓知识图谱查询工具（rockdata CLI）。当用户问及数仓/数据仓库相关问题时使用：
   表的含义与字段含义、字段标准/标准字段、字段同义与冲突、血缘（字段级/表级、来源表、
-  加工逻辑/加工口径）、任务依赖（调度依赖、数据依赖、任务的输入输出表）、join 条件与
-  Wren MDL、搜索数仓对象，或提到 rockdata、rockdata-out、语义补全/语义覆盖层时触发。
-  只读查询优先，语义补全仅针对用户指定的表。
+  加工逻辑/加工口径）、指标知识库（指标检索、指标口径、指标来源表/字段、指标 SQL 构建）、
+  任务依赖（调度依赖、数据依赖、任务的输入输出表）、join 条件与 Wren MDL、搜索数仓对象，
+  或提到 rockdata、rockdata-out、语义补全/语义覆盖层时触发。只读查询优先，语义补全仅针对用户指定的表。
 ---
 
 # rockdata：数仓知识图谱 Skill
@@ -35,8 +35,10 @@ description: >-
 - 构建后检查 JSON 的 `warnings`，并在非零时查看 `report.md` 的“构建警告”，不要把缺输入的
   不完整图谱当作完整结果回答。
 - 产物已存在且新鲜 → 直接查询，不要重建。
+- 指标查询前：若 `rockdata.db` 没有 `metrics` 表数据或 metrics CSV / `mdl/overlay/metrics.yaml`
+  更新，运行 `rockdata metric import --json`（专用导入，不跑 build；会自动刷新 report.html）。
 
-## 2. 查询速查表（按五类目标）
+## 2. 查询速查表（按六类目标）
 
 | 目标 | 命令 |
 | --- | --- |
@@ -48,6 +50,8 @@ description: >-
 | 表级血缘 | `rockdata lineage table <表> --up 1 --down 1 --json` |
 | 任务来源表/产出表 | `rockdata task show <task_id> --json`（input_slots / output_slots，含上游任务与中间表标记） |
 | 任务依赖遍历 | `rockdata task deps <task_id> --up 2 --down 2 --json`（`--direction up|down|both`，边含调度/数据依赖类型） |
+| 指标导入与检索 | `rockdata metric import --json`（读 `sources.metrics_files` + overlay，整表重建并刷新报告）；`rockdata metric search "<关键词>" --json`（FTS5 + 短词 LIKE，按指标编码聚合）；`rockdata metric show <指标编码> --json`（全部展开行 + 真实表/模型/字段解析）；`rockdata metric list [--l1] [--l2] [--type] [--source-table] [--limit] [--offset] --json`（展开行） |
+| 表模型 MDL 字段语义 | `rockdata mdl show <表\|model> --json`（effective MDL 的字段类型/描述/主键 + 相关 relationships；表无模型时回退 snapshot 列） |
 | 两表 join 条件 | `rockdata mdl join <表A> <表B> --json`（Wren MDL relationship：join_type + condition） |
 | 语义冲突总览 | `rockdata conflict list --json`（可加 `--kind non_canonical` 等过滤） |
 | 只读 SQL 逃生口 | `rockdata sql "SELECT ... FROM v_field_lineage LIMIT 20" --json` |
@@ -72,6 +76,53 @@ description: >-
   `rockdata sql "SELECT * FROM v_fields WHERE column_name='amt' LIMIT 50" --json`。
   可用视图：`v_tables`、`v_fields`、`v_table_lineage`、`v_field_lineage`、`v_tasks`、
   `v_task_slots`、`v_task_deps`、`v_conflicts`。
+
+## 3.5 指标 → SQL 工作流
+
+用户用业务口径提出统计需求（例：“统计华东区店铺本月的销售额”）时：
+
+1. `rockdata metric search "销售额" --json` —— 模糊匹配指标编码、名称、定义、计算逻辑、
+   来源库表/字段；结果按指标编码聚合，含 `metric_code`、`name`、`score`、`matched_fields`、
+   `snippet`、`source_tables`、`source_fields`。多候选时向用户确认选哪个指标。
+2. `rockdata metric show <metric_code> --json` —— 取指标定义、计算逻辑、取数逻辑、指标类型、
+   单位，以及该编码下全部展开行（`rows[].source_table/source_field` + `resolution`：
+   `resolved` / `ambiguous` / `unresolved`，候选 4 段 `table_id`、MDL `model_name`、
+   `field_exists`）。优先选 `resolved` 行；`ambiguous` 让用户确认候选表；`unresolved`
+   继续用 `rockdata search <表名>` 人工定位。
+3. `rockdata mdl show <table_id 或 model_name> --json` —— 取该表模型全部字段
+   （`name`、`type`、`description`、`is_primary_key`）及相关 relationships（如维度表 join）。
+   需要更多字段语义时可再用 `rockdata table show` / `rockdata field show`。
+4. 用**字段名 + 类型 + 描述**做语义判断，不要写死字段名：
+   - 日期/时间字段：如 `dt`、`stat_date`、`period_sdate`、描述含“日期/时间/账期”；
+     根据用户时间表达（“本月”= 当前自然月首日到月末/今日）生成过滤条件；
+   - 地区/组织字段：如 `region_name`、`area`、`province`、`org_lno`、描述含“大区/区域/省区/机构”；
+     根据用户筛选值生成过滤条件；
+   - 找不到对应字段或语义不确定时先向用户确认，不要臆造字段。
+5. 聚合/度量表达式由 Agent 根据 `metric_type`（原子/派生/复合指标）、指标定义/计算逻辑、
+   来源字段类型与字段描述推导（如 `SUM(sal_amt)`、`COUNT(DISTINCT ...)`、比率等）；
+   **口径不明确时必须先问用户**，不要凭空假设。
+6. 按 Spark SQL 组织查询：从来源表 `SELECT <聚合表达式> AS <指标名> FROM <表> WHERE <日期/地区过滤>`
+   （多维统计加 `GROUP BY`）；拆分/复合指标按计算逻辑逐步组合。引用表使用
+   `rockdata table show` / `mdl show` 返回的真实表标识（必要时按 `sql_dialect` 使用
+   `schema.table` 形式）。
+7. 输出 SQL 时说明：所用指标编码、来源表/字段、聚合口径、日期/地区字段的语义判断依据；
+   若用了近似假设（如“本月”按自然月、`period_sdate` 为 `yyyyMMdd` 字符串格式）要明确写出。
+
+示例（仅示意流程，字段名必须以 `mdl show` 的结果为准）：
+
+```text
+rockdata metric search "销售额" --json
+  -> MM_0303_014 销售额（定义：发货口径的销售额）
+rockdata metric show MM_0303_014 --json
+  -> rows 中取 resolved 行：dws_pub.dws_fact_day_org_mem_sal / sal_amt
+rockdata mdl show dlf.spark_catalog.dws_pub.dws_fact_day_org_mem_sal --json
+  -> 字段含 sal_amt(销售额)、region_name(大区)、stat_date(统计日期)
+  -> 语义匹配：region_name 过滤 '华东'，stat_date 过滤本月范围
+  -> SELECT SUM(sal_amt) AS sales_amt
+     FROM dlf.spark_catalog.dws_pub.dws_fact_day_org_mem_sal
+     WHERE region_name = '华东'
+       AND stat_date BETWEEN '2026-12-01' AND '2026-12-31';
+```
 
 ## 4. 语义补全工作流（只对用户指定的表）
 

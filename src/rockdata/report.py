@@ -27,7 +27,10 @@ from pathlib import Path
 from rockdata.config import ProjectDefaults
 from rockdata.ids import InvalidTableId, model_name, table_id_from_str
 from rockdata.mdl import MdlOverlay, OverlayError, load_overlay
+from rockdata.metrics import build_report_metrics
 from rockdata.report_semantic_js import SEMANTIC_JS
+from rockdata.report_metrics_js import METRICS_JS
+from rockdata.report_layout import build_report_layouts
 
 _HUB_LIMIT = 10
 _MAX_SQL_EMBED = 4000
@@ -211,6 +214,17 @@ def _gather(db_path: Path) -> dict:
             "unparsed": len(unparsed),
             "warnings": len(warnings),
         }
+        metrics_payload = build_report_metrics(
+            Path(db_path).parent, tables, columns, conn
+        )
+        layouts_payload = build_report_layouts(
+            tasks=tasks,
+            task_deps=task_deps,
+            tables=tables,
+            columns=columns,
+            table_lineage=table_lineage,
+            column_lineage=column_lineage,
+        )
     finally:
         conn.close()
 
@@ -279,6 +293,8 @@ def _gather(db_path: Path) -> dict:
         "missing_metadata": missing_metadata,
         "config_path": meta.get("config_path", ""),
         **overlay_baseline,
+        **metrics_payload,
+        "layouts": layouts_payload,
     }
 
 
@@ -638,6 +654,43 @@ table.grid th { background: #e2e8f0; }
              padding-bottom: 3px; }
 .report h3 { font-size: 13px; margin: 10px 0 4px 0; color: #334155; }
 .report { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px 18px; }
+/* metrics tab */
+.metrics-view { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px;
+  padding: 12px 14px; max-height: 82vh; display: flex; flex-direction: column; gap: 8px; }
+.metrics-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.metrics-controls input, .metrics-controls select, .metrics-controls button {
+  font-size: 12px; padding: 5px 8px; border: 1px solid #94a3b8; border-radius: 6px;
+  background: #ffffff; }
+.metrics-controls input { width: 260px; }
+.metrics-controls button { cursor: pointer; }
+#metrics-status { font-size: 12px; color: #475569; margin-left: auto; }
+.metrics-table-wrap { overflow: auto; max-height: 62vh; border: 1px solid #e2e8f0; border-radius: 6px; }
+table#metrics-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+table#metrics-table th, table#metrics-table td { border-bottom: 1px solid #e2e8f0;
+  padding: 4px 8px; text-align: left; vertical-align: top; }
+table#metrics-table th { background: #f1f5f9; position: sticky; top: 0; z-index: 1; }
+table#metrics-table tr.metric-row { cursor: pointer; }
+table#metrics-table tr.metric-row:hover { background: #eff6ff; }
+table#metrics-table tr.metric-row.selected { background: #dbeafe; }
+.metrics-status-resolved { color: #047857; }
+.metrics-status-ambiguous { color: #b45309; }
+.metrics-status-unresolved { color: #b91c1c; }
+.metrics-pager { display: flex; gap: 8px; align-items: center; font-size: 12px; color: #475569; }
+.metrics-pager button { font-size: 12px; padding: 3px 8px; border: 1px solid #94a3b8;
+  border-radius: 4px; background: #ffffff; cursor: pointer; }
+.metrics-pager button:disabled { opacity: 0.45; cursor: default; }
+#metrics-yaml-preview { display: none; width: 100%; min-height: 120px; font-family: monospace;
+  font-size: 11px; border: 1px solid #94a3b8; border-radius: 6px; padding: 6px; }
+#metrics-yaml-preview.open { display: block; }
+.metric-form label { display: block; font-size: 11px; color: #475569; margin: 6px 0; }
+.metric-form input, .metric-form textarea, .metric-form select {
+  width: 100%; box-sizing: border-box; font-size: 12px; padding: 4px 6px;
+  border: 1px solid #94a3b8; border-radius: 4px; font-family: inherit; }
+.metric-form textarea { min-height: 52px; }
+.metric-readonly { font-size: 12px; color: #334155; margin: 3px 0; word-break: break-all; }
+.metric-row-detail { font-size: 11px; margin: 3px 0; padding: 4px; background: #f8fafc;
+  border: 1px solid #e2e8f0; border-radius: 4px; word-break: break-all; }
+.metric-delete-btn { border-color: #b91c1c; color: #b91c1c; background: #fef2f2; }
 </style>
 </head>
 <body>
@@ -646,6 +699,7 @@ table.grid th { background: #e2e8f0; }
   <nav id="tabs">
     <button data-tab="task" class="active">任务依赖图</button>
     <button data-tab="lineage">表/字段血缘图</button>
+    <button data-tab="metrics">指标</button>
     <button data-tab="report">报告</button>
   </nav>
 </header>
@@ -656,6 +710,8 @@ table.grid th { background: #e2e8f0; }
   </div>
   <button id="btn-overview" type="button">全图</button>
   <button id="btn-back" type="button" disabled>返回</button>
+  <button id="btn-reset-layout" type="button" disabled>重置布局</button>
+  <button id="btn-reshuffle-layout" type="button" disabled>重新打乱</button>
   <select id="focus-depth" title="上下游跳数">
     <option value="1">1 跳</option>
     <option value="2">2 跳</option>
@@ -678,6 +734,7 @@ table.grid th { background: #e2e8f0; }
     <div class="graph-wrap"><canvas id="canvas-lineage"></canvas></div>
     <div id="note-lineage" class="note"></div>
   </section>
+  <section id="view-metrics" class="view"><div id="metrics-view" class="metrics-view"></div></section>
   <section id="view-report" class="view"><div class="report">
 __REPORT_HTML__
   </div></section>
@@ -837,7 +894,7 @@ window.ROCKDATA = __DATA_JSON__;
     var canvas = document.getElementById(canvasId);
     var ctx = canvas.getContext("2d");
     var note = document.getElementById(noteId);
-    var view = { w: 640, h: VIEW_HEIGHT, alpha: 1, kind: kind,
+    var view = { w: 640, h: VIEW_HEIGHT, kind: kind,
                  camera: { x: 0, y: 0, k: 1 }, onChange: null };
     var mode = "overview";
     var showFields = false;
@@ -850,6 +907,13 @@ window.ROCKDATA = __DATA_JSON__;
     var hover = null;
     var lastClick = { id: null, time: 0 };
     var DOUBLE_CLICK_MS = 450;
+    var currentLayout = null;
+    var currentGroups = {};
+    var currentLayoutKey = "";
+    var transition = null;
+    var dirty = true;
+    var cameraAuto = true;
+    var shuffleSeed = 0;
 
     function nodeRadius(node) {
       return (node.kind === "field" ? 3 : 6) + Math.min(12, node.deg);
@@ -880,6 +944,76 @@ window.ROCKDATA = __DATA_JSON__;
       };
     }
 
+    function fallbackPosition(index) {
+      return { x: (index % 40) * 30 + 30, y: Math.floor(index / 40) * 30 + 30 };
+    }
+
+    function clusterCenterFor(node) {
+      var group = (currentGroups && currentGroups[node.id]) || "";
+      if (currentLayout && currentLayout.clusters) {
+        for (var i = 0; i < currentLayout.clusters.length; i++) {
+          var cluster = currentLayout.clusters[i];
+          if (cluster.group === group) {
+            return { x: cluster.x + cluster.w / 2, y: cluster.y + cluster.h / 2 };
+          }
+        }
+      }
+      if (currentLayout) {
+        return { x: currentLayout.width / 2, y: currentLayout.height / 2 };
+      }
+      return { x: view.w / 2, y: view.h / 2 };
+    }
+
+    function fitCameraToLayout() {
+      if (!currentLayout || !currentLayout.width || !currentLayout.height) {
+        view.camera = { x: view.w / 2, y: view.h / 2, k: 1 };
+        cameraAuto = true;
+        return;
+      }
+      var pad = 24;
+      var k = Math.min(
+        1.2,
+        (view.w - pad * 2) / currentLayout.width,
+        (view.h - pad * 2) / currentLayout.height
+      );
+      if (!isFinite(k) || k <= 0) { k = 1; }
+      k = Math.max(0.05, k);
+      view.camera = {
+        x: currentLayout.width / 2,
+        y: currentLayout.height / 2,
+        k: k
+      };
+      cameraAuto = true;
+    }
+
+    function applyDefaultLayout(animate) {
+      var from = {}, targets = {};
+      nodes.forEach(function (node, index) {
+        var coord = currentLayout && currentLayout.nodes
+          ? currentLayout.nodes[node.id] : null;
+        var target = coord
+          ? [coord[0], coord[1]]
+          : [fallbackPosition(index).x, fallbackPosition(index).y];
+        targets[node.id] = target;
+        node.vx = 0; node.vy = 0;
+        if (animate) {
+          var center = clusterCenterFor(node);
+          from[node.id] = [center.x, center.y];
+          node.x = center.x;
+          node.y = center.y;
+        } else {
+          node.x = target[0];
+          node.y = target[1];
+        }
+        node._layoutPlaced = true;
+      });
+      transition = animate
+        ? { targets: targets, from: from, start: null, duration: 300 }
+        : null;
+      fitCameraToLayout();
+      dirty = true;
+    }
+
     function showOverview(opts) {
       opts = opts || {};
       if (!opts.skipHistory && mode === "focus") {
@@ -888,24 +1022,75 @@ window.ROCKDATA = __DATA_JSON__;
       mode = "overview";
       focusState = null;
       lastClick.id = null; lastClick.time = 0;
+      currentLayoutKey = kind === "task" ? "task" :
+        (showFields ? "lineageFields" : "lineage");
+      currentLayout = (DATA && DATA.layouts && DATA.layouts[currentLayoutKey]) || null;
+      currentGroups = (currentLayout && currentLayout.groups) || {};
       var full = kind === "task" ? getTaskGraph() : getLineageGraph(showFields);
       var capped = capGraph(full);
       setGraph(capped, capped.total);
-      nodes.forEach(function (n) {
-        if (!n._overviewInit) {
-          n._overviewInit = true;
-          n.x = view.w / 2 + (Math.random() - 0.5) * view.w * 0.7;
-          n.y = view.h / 2 + (Math.random() - 0.5) * view.h * 0.7;
-        }
-        n.vx = 0; n.vy = 0;
-      });
-      view.camera = { x: view.w / 2, y: view.h / 2, k: 1 };
-      view.alpha = 1;
+      var needInit = nodes.some(function (n) { return !n._layoutPlaced; });
+      if (opts.resetLayout) {
+        shuffleSeed = 0;
+        applyDefaultLayout(false);
+      } else if (needInit) {
+        applyDefaultLayout(true);
+      } else if (!transition) {
+        fitCameraToLayout();
+      }
+      dirty = true;
       note.textContent = "节点 " + nodes.length + " / 边 " + edges.length +
         (graphTotal ? "（共 " + graphTotal + " 个节点，仅显示度数最高的 " +
           nodes.length + " 个）" : "") +
         " · 滚轮缩放，拖空白平移，点击节点看详情，双击设为中心";
       notify();
+    }
+
+    function hashSeed(text) {
+      var h = 2166136261;
+      for (var i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    }
+
+    function applyShuffle() {
+      if (!currentLayout) { return; }
+      shuffleSeed += 1;
+      var byGroup = {};
+      nodes.forEach(function (node) {
+        var group = currentGroups[node.id] || "";
+        if (!byGroup[group]) { byGroup[group] = []; }
+        byGroup[group].push(node);
+      });
+      Object.keys(byGroup).forEach(function (group) {
+        var members = byGroup[group];
+        var positions = [];
+        members.forEach(function (node) {
+          var coord = currentLayout.nodes[node.id];
+          if (coord) { positions.push([coord[0], coord[1]]); }
+        });
+        if (!positions.length) { return; }
+        positions.sort(function (a, b) {
+          return (a[1] - b[1]) || (a[0] - b[0]);
+        });
+        var ranked = members.slice().sort(function (a, b) {
+          var ha = hashSeed(String(a.id) + ":" + shuffleSeed);
+          var hb = hashSeed(String(b.id) + ":" + shuffleSeed);
+          if (ha !== hb) { return ha - hb; }
+          return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+        });
+        ranked.forEach(function (node, index) {
+          var pos = positions[index % positions.length];
+          node.x = pos[0];
+          node.y = pos[1];
+          node.vx = 0; node.vy = 0;
+        });
+      });
+      transition = null;
+      fitCameraToLayout();
+      dirty = true;
     }
 
     function resize() {
@@ -920,58 +1105,13 @@ window.ROCKDATA = __DATA_JSON__;
       canvas.style.height = view.h + "px";
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       if (mode === "overview" && view.camera) {
-        view.camera.x += (view.w - prevW) / 2;
-      }
-    }
-
-    function step() {
-      var i, j, a, b, dx, dy, dist2, dist, f, na, nb;
-      var cx = view.w / 2, cy = view.h / 2;
-      var n = nodes.length;
-      // repulsion (short-range cutoff keeps large graphs tractable)
-      for (i = 0; i < n; i++) {
-        a = nodes[i];
-        for (j = i + 1; j < n; j++) {
-          b = nodes[j];
-          dx = a.x - b.x; dy = a.y - b.y;
-          dist2 = dx * dx + dy * dy;
-          if (dist2 > 360000) { continue; }
-          if (dist2 < 0.01) {
-            dx = Math.random() - 0.5; dy = Math.random() - 0.5;
-            dist2 = dx * dx + dy * dy;
-            if (dist2 < 0.0001) { dist2 = 0.0001; }
-          }
-          dist = Math.sqrt(dist2);
-          f = 1400 / dist2;
-          dx /= dist; dy /= dist;
-          a.vx += dx * f; a.vy += dy * f;
-          b.vx -= dx * f; b.vy -= dy * f;
+        if (cameraAuto && currentLayout) {
+          fitCameraToLayout();
+        } else {
+          view.camera.x += (view.w - prevW) / 2;
         }
       }
-      // springs along edges
-      edges.forEach(function (e) {
-        na = byId[e.source]; nb = byId[e.target];
-        if (!na || !nb) { return; }
-        dx = nb.x - na.x; dy = nb.y - na.y;
-        dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
-        f = (dist - (e.kind === "member" ? 34 : 90)) * 0.03;
-        dx /= dist; dy /= dist;
-        na.vx += dx * f; na.vy += dy * f;
-        nb.vx -= dx * f; nb.vy -= dy * f;
-      });
-      // gravity + integration + damping
-      nodes.forEach(function (node) {
-        node.vx += (cx - node.x) * 0.0025;
-        node.vy += (cy - node.y) * 0.0025;
-        if (node !== dragging) {
-          node.vx *= 0.82; node.vy *= 0.82;
-          node.x += node.vx; node.y += node.vy;
-        }
-        if (node.x < 10) { node.x = 10; }
-        if (node.x > view.w - 10) { node.x = view.w - 10; }
-        if (node.y < 10) { node.y = 10; }
-        if (node.y > view.h - 10) { node.y = view.h - 10; }
-      });
+      dirty = true;
     }
 
     function drawRing(x, y, r, color) {
@@ -1008,11 +1148,30 @@ window.ROCKDATA = __DATA_JSON__;
       ctx.translate(view.w / 2, view.h / 2);
       ctx.scale(k, k);
       ctx.translate(-cam.x, -cam.y);
+      if (mode === "overview" && currentLayout && currentLayout.clusters) {
+        currentLayout.clusters.forEach(function (cluster) {
+          ctx.fillStyle = "rgba(148,163,184,0.08)";
+          ctx.strokeStyle = "#cbd5e1";
+          ctx.lineWidth = 1 / k;
+          ctx.fillRect(cluster.x, cluster.y, cluster.w, cluster.h);
+          ctx.strokeRect(cluster.x, cluster.y, cluster.w, cluster.h);
+          ctx.fillStyle = "#64748b";
+          ctx.font = "11px sans-serif";
+          ctx.fillText(
+            cluster.group + " (" + cluster.count + ")",
+            cluster.x + 5,
+            cluster.y + 14
+          );
+        });
+      }
       edges.forEach(function (e) {
         var na = byId[e.source], nb = byId[e.target];
         if (!na || !nb) { return; }
-        var color = e.kind === "member" ? COLORS.member :
-          (e.kind === "fieldlineage" ? COLORS.fieldLineage : COLORS.other);
+        var crossCluster = mode === "overview" && currentGroups &&
+          currentGroups[e.source] !== currentGroups[e.target];
+        var color = crossCluster ? "rgba(100,116,139,0.22)" :
+          (e.kind === "member" ? COLORS.member :
+            (e.kind === "fieldlineage" ? COLORS.fieldLineage : COLORS.other));
         ctx.beginPath();
         ctx.moveTo(na.x, na.y);
         ctx.lineTo(nb.x, nb.y);
@@ -1088,11 +1247,13 @@ window.ROCKDATA = __DATA_JSON__;
         dragging = node;
         dragStart = p;
         dragMoved = 0;
-        if (mode === "overview") { view.alpha = Math.max(view.alpha, 0.3); }
+        dirty = true;
         evt.preventDefault();
       } else {
         panning = { sx: p.x, sy: p.y, camX: view.camera.x, camY: view.camera.y };
         canvas.style.cursor = "grabbing";
+        cameraAuto = false;
+        dirty = true;
         evt.preventDefault();
       }
     });
@@ -1104,16 +1265,19 @@ window.ROCKDATA = __DATA_JSON__;
         dragging.vx = 0; dragging.vy = 0;
         var mdx = p.x - dragStart.x, mdy = p.y - dragStart.y;
         dragMoved = Math.max(dragMoved, Math.sqrt(mdx * mdx + mdy * mdy));
-        if (mode === "overview") { view.alpha = Math.max(view.alpha, 0.25); }
+        dirty = true;
       } else if (panning) {
         var k = view.camera.k;
         view.camera.x = panning.camX - (p.x - panning.sx) / k;
         view.camera.y = panning.camY - (p.y - panning.sy) / k;
+        cameraAuto = false;
+        dirty = true;
       }
       var node = nodeAt(p.x, p.y);
       if (node !== hover) {
         hover = node;
         canvas.style.cursor = node ? "pointer" : (panning ? "grabbing" : "default");
+        dirty = true;
       }
     });
     window.addEventListener("mouseup", function () {
@@ -1136,10 +1300,12 @@ window.ROCKDATA = __DATA_JSON__;
           }
         }
         dragging = null;
+        dirty = true;
       }
       if (panning) {
         panning = null;
         canvas.style.cursor = hover ? "pointer" : "default";
+        dirty = true;
       }
     });
     canvas.addEventListener("wheel", function (evt) {
@@ -1155,11 +1321,68 @@ window.ROCKDATA = __DATA_JSON__;
       cam.k = newK;
       cam.x = wx - (p.x - view.w / 2) / newK;
       cam.y = wy - (p.y - view.h / 2) / newK;
+      cameraAuto = false;
+      dirty = true;
     }, { passive: false });
 
+    function advance(now) {
+      if (transition) {
+        if (transition.start === null) { transition.start = now; }
+        var t = Math.min(1, Math.max(0, (now - transition.start) / transition.duration));
+        var ease = 1 - Math.pow(1 - t, 3);
+        nodes.forEach(function (node) {
+          var from = transition.from[node.id];
+          var target = transition.targets[node.id];
+          if (from && target) {
+            node.x = from[0] + (target[0] - from[0]) * ease;
+            node.y = from[1] + (target[1] - from[1]) * ease;
+          }
+        });
+        if (t >= 1) {
+          nodes.forEach(function (node) {
+            var target = transition.targets[node.id];
+            if (target) { node.x = target[0]; node.y = target[1]; }
+          });
+          transition = null;
+        }
+        dirty = true;
+      }
+      if (dirty) {
+        draw();
+        dirty = false;
+      }
+    }
+
     view.resize = resize;
-    view.step = step;
     view.draw = draw;
+    view.invalidate = function () { dirty = true; };
+    view.advance = advance;
+    view.resetLayout = function () {
+      if (mode !== "overview") {
+        showOverview({ skipHistory: true, resetLayout: true });
+      } else {
+        shuffleSeed = 0;
+        applyDefaultLayout(false);
+      }
+      dirty = true;
+    };
+    view.reshuffleLayout = function () {
+      if (mode !== "overview") {
+        showOverview({ skipHistory: true, resetLayout: true });
+      }
+      applyShuffle();
+      dirty = true;
+    };
+    view.getNodePositions = function () {
+      var out = {};
+      nodes.forEach(function (node) { out[node.id] = [node.x, node.y]; });
+      return out;
+    };
+    view.getLayoutKey = function () { return currentLayoutKey; };
+    view.getGraphState = function () {
+      return { mode: mode, showFields: showFields, nodeCount: nodes.length,
+               edgeCount: edges.length, layoutKey: currentLayoutKey };
+    };
     view.showOverview = showOverview;
     view.setShowFields = function (flag) {
       if (kind !== "lineage") { return; }
@@ -1243,7 +1466,8 @@ window.ROCKDATA = __DATA_JSON__;
       if (fitCamera !== false) {
         view.camera = { x: 0, y: 0, k: fit };
       }
-      view.alpha = 0;
+      transition = null;
+      dirty = true;
       note.textContent = "聚焦：" + st.centerLabel + " · 上游 " + upCount +
         " / 下游 " + downCount + " · 深度 " + st.depth + " 跳" +
         (st.truncated ? "（另有 " + st.truncated + " 个节点超过上限 " + FOCUS_MAX + " 未显示）" : "") +
@@ -1495,6 +1719,7 @@ window.ROCKDATA = __DATA_JSON__;
   function select(node) {
     state.selected = node;
     if (typeof semClearEdit === "function") { semClearEdit(); }
+    if (views && views[active] && views[active].invalidate) { views[active].invalidate(); }
     renderDetail();
   }
 
@@ -1506,6 +1731,7 @@ window.ROCKDATA = __DATA_JSON__;
   var sections = {
     task: document.getElementById("view-task"),
     lineage: document.getElementById("view-lineage"),
+    metrics: document.getElementById("view-metrics"),
     report: document.getElementById("view-report")
   };
   var tabButtons = Array.prototype.slice.call(document.querySelectorAll("#tabs button"));
@@ -1527,8 +1753,9 @@ window.ROCKDATA = __DATA_JSON__;
       if (detailBody) {
         detailBody.innerHTML = "<p>点击图中的节点查看详情。</p>";
       }
-      if (views[active]) { views[active].resize(); }
+      if (views[active]) { views[active].resize(); views[active].invalidate(); }
       syncToolbar();
+      if (typeof metricsOnTab === "function") { metricsOnTab(active); }
     });
   });
 
@@ -1539,12 +1766,29 @@ window.ROCKDATA = __DATA_JSON__;
   var showFieldsCheck = document.getElementById("show-fields");
   var modeLabel = document.getElementById("mode-label");
   var showFieldsLabel = showFieldsCheck.parentElement;
+  var resetLayoutBtn = document.getElementById("btn-reset-layout");
+  var reshuffleLayoutBtn = document.getElementById("btn-reshuffle-layout");
+
+  if (resetLayoutBtn) {
+    resetLayoutBtn.addEventListener("click", function () {
+      var v = views[active];
+      if (v && v.resetLayout) { v.resetLayout(); }
+    });
+  }
+  if (reshuffleLayoutBtn) {
+    reshuffleLayoutBtn.addEventListener("click", function () {
+      var v = views[active];
+      if (v && v.reshuffleLayout) { v.reshuffleLayout(); }
+    });
+  }
 
   function syncToolbar() {
     var v = views[active];
     var isGraph = !!v;
     btnOverview.disabled = !isGraph;
     depthSelect.disabled = !isGraph;
+    if (resetLayoutBtn) { resetLayoutBtn.disabled = !isGraph; }
+    if (reshuffleLayoutBtn) { reshuffleLayoutBtn.disabled = !isGraph; }
     showFieldsLabel.style.display = active === "lineage" ? "" : "none";
     if (v && v.getState) {
       var st = v.getState();
@@ -1670,6 +1914,8 @@ window.ROCKDATA = __DATA_JSON__;
 
   __SEMANTIC_JS__
 
+  __METRICS_JS__
+
   // ---------- search index / suggestions ----------
   var searchIndexCache = {};
   function buildSearchIndex(kind) {
@@ -1762,6 +2008,7 @@ window.ROCKDATA = __DATA_JSON__;
   var search = document.getElementById("search");
   search.addEventListener("input", function () {
     state.query = search.value.trim().toLowerCase();
+    if (views[active] && views[active].invalidate) { views[active].invalidate(); }
     renderSearchResults(active, state.query);
   });
   search.addEventListener("keydown", function (evt) {
@@ -1798,17 +2045,16 @@ window.ROCKDATA = __DATA_JSON__;
     Object.keys(views).forEach(function (key) { views[key].resize(); });
   });
 
-  function frame() {
+  function frame(now) {
     var v = views[active];
-    if (v) {
-      if (v.alpha > 0.005) {
-        v.step();
-        v.alpha *= 0.985;
-      }
-      v.draw();
-    }
+    if (v && v.advance) { v.advance(now || Date.now()); }
     requestAnimationFrame(frame);
   }
+  window.__rockdataGraph = {
+    view: function (kind) { return views[kind]; },
+    active: function () { return active; },
+    layout: function (key) { return (DATA.layouts || {})[key]; }
+  };
   requestAnimationFrame(frame);
 })();
 </script>
@@ -1822,6 +2068,7 @@ def _render_html(data: dict) -> str:
     return (
         _TEMPLATE.replace("__REPORT_HTML__", _render_report_section(data))
         .replace("__SEMANTIC_JS__", SEMANTIC_JS)
+        .replace("__METRICS_JS__", METRICS_JS)
         .replace("__DATA_JSON__", payload)
     )
 

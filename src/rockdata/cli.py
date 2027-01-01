@@ -21,11 +21,19 @@ from rockdata.metadata_sync import (
     apply_synced_metadata_to_snapshot,
     sync_table_metadata,
 )
+from rockdata.metrics import (
+    MetricError,
+    import_metrics,
+    metric_list,
+    metric_search,
+    metric_show,
+)
 from rockdata.query import (
     QueryError,
     lineage_field,
     lineage_table,
     mdl_joins,
+    mdl_show,
     show_field,
     show_table,
     show_task,
@@ -719,6 +727,228 @@ def mdl_join(table_a: str, table_b: str, config_path: Path, as_json: bool) -> No
     for rel in relationships:
         click.echo(
             f"  - {rel['name']} [{rel['join_type']}] {rel['condition']}"
+        )
+
+
+@mdl.command("show")
+@click.argument("ref")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the model as JSON.")
+def mdl_show_cmd(ref: str, config_path: Path, as_json: bool) -> None:
+    """Show an effective MDL model (fields, descriptions, relationships)."""
+    config = _query_config(config_path)
+    try:
+        result = mdl_show(config.output_dir, ref, config.defaults)
+    except QueryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    click.echo(f"model: {result['model_name']} (exists={result['model_exists']})")
+    if result["table_id"]:
+        click.echo(f"  table: {result['table_id']}")
+    if result.get("note"):
+        click.echo(f"  note: {result['note']}")
+    if result["primary_key"]:
+        click.echo(f"  primary key: {', '.join(result['primary_key'])}")
+    click.echo(f"  columns ({len(result['columns'])}):")
+    for column in result["columns"]:
+        flags = []
+        if column.get("is_primary_key"):
+            flags.append("PK")
+        if column.get("is_calculated"):
+            flags.append("calculated")
+        suffix = f" [{'/'.join(flags)}]" if flags else ""
+        desc = f" - {column['description']}" if column["description"] else ""
+        click.echo(f"    - {column['name']} {column['type']}{suffix}{desc}")
+    rels = result["relationships"]
+    click.echo(f"  relationships ({len(rels)}):")
+    for rel in rels:
+        click.echo(f"    - {rel['name']} [{rel['join_type']}] {rel['condition']}")
+
+
+@main.group()
+def metric() -> None:
+    """Import and query the metric knowledge base (CSV + overlay)."""
+
+
+@metric.command("import")
+@click.argument(
+    "files", nargs=-1, type=click.Path(path_type=Path, exists=False)
+)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+def metric_import_cmd(
+    files: tuple[Path, ...], config_path: Path, as_json: bool
+) -> None:
+    """Parse metrics CSV files (+ overlay), replace metrics tables, refresh report."""
+    config = load_config(config_path)
+    try:
+        result = import_metrics(config, list(files) or None)
+    except MetricError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    click.echo(
+        f"imported metrics={result['metrics']} records={result['records']}"
+        f" rows={result['rows']} files={len(result['files'])}"
+    )
+    for warning in result["warnings"]:
+        click.echo(f"warning: {warning}", err=True)
+    click.echo(f"report updated: {result['report_html']}")
+
+
+@metric.command("search")
+@click.argument("query")
+@click.option("--limit", type=int, default=20, show_default=True)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print results as JSON.")
+def metric_search_cmd(
+    query: str, limit: int, config_path: Path, as_json: bool
+) -> None:
+    """Fuzzy-search metrics by code, name, definition, logic or source."""
+    config = load_config(config_path)
+    try:
+        results = metric_search(config.output_dir, query, limit=limit)
+    except MetricError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(results)
+        return
+    if not results:
+        click.echo("no metrics found")
+        return
+    for item in results:
+        tables = ",".join(item["source_tables"][:3])
+        click.echo(
+            f"{item['metric_code']}\t{item['name']}\t{item['metric_type']}"
+            f"\t[{tables}]\tscore={item['score']}"
+        )
+        if item["snippet"]:
+            click.echo(f"    {item['snippet']}")
+
+
+@metric.command("show")
+@click.argument("code")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the metric as JSON.")
+def metric_show_cmd(code: str, config_path: Path, as_json: bool) -> None:
+    """Show one metric code with all expanded source table/field rows."""
+    config = load_config(config_path)
+    try:
+        result = metric_show(config.output_dir, code, config.defaults)
+    except MetricError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    click.echo(f"metric: {result['metric_code']} {result['name']}")
+    for label, key in (
+        ("L1", "l1"),
+        ("L2", "l2"),
+        ("类型", "metric_type"),
+        ("单位", "unit"),
+        ("精度", "precision"),
+        ("定义", "definition"),
+        ("计算逻辑", "calculation"),
+        ("取数逻辑", "fetch_logic"),
+    ):
+        if result.get(key):
+            click.echo(f"  {label}: {result[key]}")
+    click.echo(f"  rows ({result['row_count']}):")
+    for row in result["rows"]:
+        resolution = row["resolution"]
+        detail = f" [{resolution['status']}]"
+        if resolution["candidates"]:
+            cand = resolution["candidates"][0]
+            detail += f" -> {cand['table_id']} / {cand['model_name']}"
+            if not cand["field_exists"]:
+                detail += " (field missing)"
+        click.echo(
+            f"    - {row['source_table']}.{row['source_field']}{detail}"
+        )
+
+
+@metric.command("list")
+@click.option("--l1", default=None, help="Filter by L1 business domain.")
+@click.option("--l2", default=None, help="Filter by L2 analysis topic.")
+@click.option("--type", "metric_type", default=None, help="Filter by 指标类型.")
+@click.option("--source-table", default=None, help="Filter by source table name.")
+@click.option("--limit", type=int, default=100, show_default=True)
+@click.option("--offset", type=int, default=0, show_default=True)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("rockdata.config.yaml"),
+    show_default=True,
+    help="Project configuration file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print rows as JSON.")
+def metric_list_cmd(
+    l1: str | None,
+    l2: str | None,
+    metric_type: str | None,
+    source_table: str | None,
+    limit: int,
+    offset: int,
+    config_path: Path,
+    as_json: bool,
+) -> None:
+    """List expanded metric rows (metric x source table x source field)."""
+    config = load_config(config_path)
+    try:
+        result = metric_list(
+            config.output_dir,
+            l1=l1,
+            l2=l2,
+            metric_type=metric_type,
+            source_table=source_table,
+            limit=limit,
+            offset=offset,
+        )
+    except MetricError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        _print_json(result)
+        return
+    click.echo(
+        f"metrics rows total={result['total']} limit={result['limit']}"
+        f" offset={result['offset']}"
+    )
+    for row in result["rows"]:
+        click.echo(
+            f"{row['metric_code']}\t{row['name']}\t{row['source_table']}"
+            f".{row['source_field']}\t{row['metric_type']}"
         )
 
 

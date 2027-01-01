@@ -142,11 +142,13 @@ function setDepth(depth) {
   el("focus-depth").dispatch("change", {});
 }
 
-// overview: nodes live in screen-centered coordinates (w/2, h/2) and physics
-// centers there, so the camera must also be centered on (w/2, h/2).
+// overview: nodes use the precomputed layout, so the camera centers on the
+// layout bounding box (width/2, height/2) rather than the view center.
+const taskLayout = windowObj.ROCKDATA.layouts.task;
 const ovT = lastDrawTranslate();
-assert(near(ovT[0], -500) && near(ovT[1], -310),
-  "overview camera must center on (w/2, h/2), got translate " + JSON.stringify(ovT));
+assert(near(ovT[0], -taskLayout.width / 2) && near(ovT[1], -taskLayout.height / 2),
+  "overview camera must center on layout center, got translate " + JSON.stringify(ovT) +
+  " expected " + JSON.stringify([-taskLayout.width / 2, -taskLayout.height / 2]));
 
 // focus t1: t1 -> t2 -> t3 in task graph
 focusViaSearch("t1");

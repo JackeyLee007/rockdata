@@ -11,6 +11,7 @@
 3. 字段语义冲突时标明哪个是标准字段。
 4. 沿血缘查询字段来源与加工逻辑。
 5. 查询表的加工任务，以及任务的来源表 / 产出表。
+6. 指标知识库：指标清单 CSV 导入 + overlay 增删改 + 模糊检索 + report 指标 tab + `mdl show` 支持 Agent 构建指标 SQL。
 
 ## 与 rockdata v1 的关系
 
@@ -37,6 +38,8 @@
 - **语言**：Python 3.11+，uv / pip 安装；sqlglot（Spark/Hive 方言、列级血缘）、sqlite3、PyYAML。
 - **输入源 MVP**：DataWorks 导出目录（`.schedule.json` + `.sql` 等，all-dw-tasks 风格）+ 通用文本元数据（DDL / information_schema 导出 JSON、CSV）；调度平台 API、库元数据直连、实际血缘 API 作为后续 adapter，入口接口先定。
 - **数据地图元数据同步（DLF）**：`rockdata table sync-metadata TABLE` 通过本机 `aliyun dataworks-public` CLI 拉取 Data Map 表描述与字段（实体 ID `dlf-table::ts_bigdata_dlf:<schema>::<table>`），结果写入 `output_dir/synced-metadata/<table_id>.json` 并由 build 在配置的 metadata_files 之后合并；字段列表整表替换（不追加血缘推断列，字段血缘边保留），同名空值沿用旧 metadata，表描述非空覆盖，overlay 优先；默认自动增量 build，支持 `--dry-run`/`--no-build`。静态 `report.html` 表节点详情面板仅对 `datasource=dlf` 显示「同步元数据」按钮，点击弹窗展示并复制/下载 `.sh` 命令（不引入服务端）。
+- **指标知识库**：`rockdata metric import` 专用命令读 `sources.metrics_files`（CSV 基线）与 `mdl/overlay/metrics.yaml`（`added`/`overrides`/`deleted`），按「表 × 字段」展开写入 `rockdata.db` 的 `metrics` 表与 `metrics_fts`（FTS5 trigram），`build` 不清除；`metric search`（按编码聚合、编码/名称高权重、短词 LIKE 兜底）/`show`（展开行 + 真实表/模型/字段解析 `resolved|ambiguous|unresolved`）/`list`（展开行筛选分页）；`mdl show` 读 effective MDL 模型字段/relationships（无模型回退 snapshot）；`report.html` 指标 tab 平铺行+右侧详情，支持常用字段编辑/新增/删除与草稿导出 `metrics.yaml`（映射只读）；不提供 `v_metrics`/导出指标/确定性 SQL 生成，SQL 由 Agent 按 SKILL.md 工作流结合字段语义推导（歧义先问用户）。
+- **报告图谱布局**：`write_reports` 用纯 Python 确定性算法预计算任务图/表血缘图/字段血缘图三套全图布局（任务按 workflow、表按 schema 分簇网格，簇按名称排序、簇内按度数降序网格，保持 1200/300 节点上限），坐标与簇框内嵌 `report.html`；浏览器打开自动 fit 全图并做首次 300ms 从簇中心展开的确定性过渡，之后静态布局（拖拽只移动单节点，无物理模拟），提供「重置布局」「重新打乱」按钮；簇框/组名绘制、跨簇边淡化，聚焦模式保持规则列式布局。
 - **构建**：默认增量（按文件内容哈希缓存，每个任务只对自身引用表的 schema 敏感，类似 graphify `--update`），`--force` 全量。调度依赖取自 `schedule.json` 的 inputs / nodeOutputs（已核实 6035 个节点有非空 inputs）；数据依赖由血缘的产出 / 消费关系推导。
 - **MDL**：遵循开源 Wren MDL 格式，需通过 `wren context validate`；不要求能被 wren 直接执行查询。
 - **默认产物路径**：`rockdata-out/rockdata.db`（含 FTS5 及两图逻辑分表）、`mdl/generated` + `mdl/overlay` 合并的生效 MDL、`report.html`（任务依赖图 / 表字段血缘图两个独立力导向视图 tab + 统计 / 冲突 / 未解析报告 tab，自包含离线）、Markdown 报告、Cypher 与 JSON 导出、增量缓存。

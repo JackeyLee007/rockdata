@@ -1,7 +1,7 @@
 # rockdata-v2
 
-本地数仓知识图谱：把 DataWorks 调度导出与文本元数据解析成 **任务图 / 血缘图 / 语义层（Wren MDL）**
-三份逻辑分离的存储，装进一个本地 SQLite 快照 + MDL 文件目录，让 Vibe Coding 的 Agent 用
+本地数仓知识图谱：把 DataWorks 调度导出与文本元数据解析成 **任务图 / 血缘图 / 语义层（Wren MDL）/ 指标知识库**
+四份逻辑分离的存储，装进一个本地 SQLite 快照 + MDL 文件目录，让 Vibe Coding 的 Agent 用
 少量结构化查询（单一 `rockdata` CLI + 单一 Skill）代替大量 grep / 读 SQL。
 
 定位与五个目标：
@@ -35,6 +35,7 @@ project:
 sources:
   dataworks_dirs: [./all-dw-tasks]      # DataWorks 导出目录（.schedule.json 等）
   metadata_files: [./metadata/ddl.sql]  # 文本元数据（DDL / information_schema 导出）
+  metrics_files: [./metrics/指标清单.csv]  # 指标清单 CSV（可多个，可选）
   skip_path_parts: ["作废流程"]
 
 output_dir: rockdata-out
@@ -94,6 +95,11 @@ DDL 元数据按语句拆分解析（兼容缺分号、字符串/注释内分号
 | `rockdata lineage field TABLE.COLUMN [--up N] [--down N]` | 字段级血缘（表达式 + 口径说明） |
 | `rockdata task show TASK_ID` | 任务输入/输出槽位与依赖 |
 | `rockdata task deps TASK_ID [--up N] [--down N] [--direction both\|up\|down]` | 任务依赖遍历 |
+| `rockdata metric import [FILES...]` | 解析指标 CSV + `mdl/overlay/metrics.yaml`，整表重建 metrics/metrics_fts 并刷新报告 |
+| `rockdata metric search QUERY [--limit N]` | 模糊检索指标（编码/名称/定义/计算逻辑/来源表字段，按编码聚合） |
+| `rockdata metric show CODE` | 指标详情 + 全部来源表/字段展开行及真实表/MDL 模型解析 |
+| `rockdata metric list [--l1] [--l2] [--type] [--source-table] [--limit] [--offset]` | 展开行列表（指标 × 表 × 字段） |
+| `rockdata mdl show TABLE\|MODEL` | effective MDL 模型字段/描述/主键与相关 relationships |
 | `rockdata mdl join TABLE_A TABLE_B` | 两表间的 Wren join 关系 |
 | `rockdata conflict list [--kind KIND]` | 语义冲突列表 |
 | `rockdata semantic pending --tables PATTERN [--tables ...]` | 指定表的缺失语义清单 |
@@ -113,14 +119,28 @@ rockdata-out/
 ├── rockdata.db              # SQLite 快照：任务/血缘/冲突 + FTS5
 ├── mdl/
 │   ├── generated/           # 生成的 Wren MDL（wren_project.yml、models、relationships）
-│   ├── overlay/             # 人工/LLM 覆盖层：semantic.yaml、canonical.yaml、relationships.yaml
+│   ├── overlay/             # 覆盖层：semantic.yaml、canonical.yaml、relationships.yaml、metrics.yaml
 │   └── effective/           # 合并后的有效 MDL（生成层 + 覆盖层）
-├── report.html              # 自包含 HTML 力导向图报告（任务依赖图 + 表/字段血缘图）
+├── report.html              # 自包含 HTML 报告（任务图 / 血缘图 / 指标 / 报告；打开即见预计算稳定布局）
 ├── report.md                # Markdown 报告
 ├── synced-metadata/         # 从数据地图同步的每表元数据 JSON（build 自动加载）
 ├── logs/rockdata.log        # 运行日志（时间/级别/类或模块/方法/文件名行号）
 └── exports/                 # Neo4j Cypher / JSON 图导出
 ```
+
+## 指标知识库
+
+- `sources.metrics_files` 配置指标清单 CSV（UTF-8，可多个）。`rockdata metric import` 解析 CSV：
+  `指标编码` 为主键，指标级字段 + 来源数据库/库表/字段（按换行/逗号/分号拆分去重）展开成
+  **一行 = 指标 × 来源表 × 来源字段** 写入 `rockdata.db` 的 `metrics` 表，并重建 `metrics_fts`
+  (FTS5 trigram) 索引；`rockdata build` 不会清除指标表。导入后自动刷新 `report.html`/`report.md`。
+- 人工增删改保存在 `rockdata-out/mdl/overlay/metrics.yaml`（`added` / `overrides` / `deleted`，
+  `overrides` 只需写与 CSV 不同的字段），下次 `rockdata metric import` 时合并生效。
+- `report.html`「指标」tab：一行一个（指标 × 来源表 × 字段），支持搜索/L1/类型/映射状态筛选、
+  分页；点击行右侧查看指标详情与真实表/MDL 模型解析结果，可编辑常用字段、新增/删除指标，
+  草稿存 localStorage，导出/复制 `metrics.yaml` 放到 overlay 目录后执行 `rockdata metric import`。
+- CLI：`rockdata metric search/show/list`；`rockdata mdl show <表|模型>` 读取 effective MDL
+  字段语义（类型/描述/主键/relationships），供 Agent 结合指标口径拼装 SQL（见 `skills/rockdata/SKILL.md`）。
 
 ## 从数据地图同步表元数据（DLF）
 
